@@ -8,7 +8,8 @@
 //
 // Commands (owner chat only; the first /start claims ownership unless
 // OWNER_CHAT_ID is set in the environment):
-//   /start, /help, /pcs, /status [pc-name], /ping
+//
+//	/start, /help, /pcs, /status [pc-name], /ping
 package main
 
 import (
@@ -360,6 +361,8 @@ func telegramLoop() {
 }
 
 func main() {
+	// Privacy: server koi log nahi likhta (PC naam/chat ID bhi nahi).
+	log.SetOutput(io.Discard)
 	botToken = strings.TrimSpace(os.Getenv("BOT_TOKEN"))
 	if botToken == "" {
 		log.Fatal("BOT_TOKEN environment variable set karo (server par, exe me nahi).")
