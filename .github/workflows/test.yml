@@ -6,6 +6,7 @@ on:
 jobs:
   test:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -54,9 +55,15 @@ jobs:
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
           & $iscc installer.iss
-          Start-Process .\dist\TelegramSafeControl-Setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          Start-Process .\dist\TelegramSafeControl-Setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" | Out-Null
           $appDir = Join-Path $env:LOCALAPPDATA "TelegramSafeControl"
-          if (-not (Test-Path (Join-Path $appDir "TelegramSafeControl.exe"))) { throw "Exe install nahi hua" }
+          $installed = $false
+          foreach ($i in 1..60) {
+            if (Test-Path (Join-Path $appDir "TelegramSafeControl.exe")) { $installed = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $installed) { throw "Exe install nahi hua" }
+          Start-Sleep -Seconds 3
           $runVal = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name TelegramSafeControl -ErrorAction SilentlyContinue).TelegramSafeControl
           if (-not $runVal) { throw "Auto-start registry entry nahi mili" }
           if (Test-Path (Join-Path $env:USERPROFILE "Desktop\Telegram Safe Control.lnk")) { throw "Desktop shortcut ban gaya" }
