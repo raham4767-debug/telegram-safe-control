@@ -47,7 +47,74 @@ type pcConn struct {
 	writeMu sync.Mutex
 }
 
+type releaseAsset struct {
+	Name   string `json:"name"`
+	URL    string `json:"url"`
+	Digest string `json:"digest"`
+}
+
+type releaseInfo struct {
+	Tag    string
+	Setup  releaseAsset
+	HasSet bool
+}
+
+var (
+	releaseMu     sync.Mutex
+	releaseCached releaseInfo
+	releaseAt     time.Time
+)
+
+// latestRelease GitHub se latest release ki jankari lata hai. Token
+// sirf server par GITHUB_TOKEN env me rehta hai, exe me kabhi nahi.
+func latestRelease() releaseInfo {
+	releaseMu.Lock()
+	defer releaseMu.Unlock()
+	if time.Since(releaseAt) < 10*time.Minute && releaseCached.Tag != "" {
+		return releaseCached
+	}
+	token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+	if token == "" {
+		return releaseCached
+	}
+	req, err := http.NewRequest("GET", "https://api.github.com/repos/raham4767-debug/telegram-safe-control/releases/latest", nil)
+	if err != nil {
+		return releaseCached
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return releaseCached
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return releaseCached
+	}
+	var rel struct {
+		TagName string         `json:"tag_name"`
+		Assets  []releaseAsset `json:"assets"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+		return releaseCached
+	}
+	info := releaseInfo{Tag: strings.TrimPrefix(rel.TagName, "v")}
+	for _, a := range rel.Assets {
+		if a.Name == "TelegramSafeControl-Setup.exe" {
+			info.Setup = a
+			info.HasSet = true
+		}
+	}
+	releaseCached = info
+	releaseAt = time.Now()
+	return info
+}
+
 func latestVersion() string {
+	if info := latestRelease(); info.Tag != "" {
+		return info.Tag
+	}
 	if v := strings.TrimSpace(os.Getenv("LATEST_VERSION")); v != "" {
 		return v
 	}
@@ -396,6 +463,41 @@ func main() {
 	mux.HandleFunc("/ws/device", wsHandler)
 	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, latestVersion())
+	})
+	mux.HandleFunc("/update/sha256", func(w http.ResponseWriter, r *http.Request) {
+		info := latestRelease()
+		if !info.HasSet || info.Setup.Digest == "" {
+			http.Error(w, "update unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(w, strings.TrimPrefix(info.Setup.Digest, "sha256:"))
+	})
+	mux.HandleFunc("/update/setup.exe", func(w http.ResponseWriter, r *http.Request) {
+		info := latestRelease()
+		token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+		if !info.HasSet || token == "" {
+			http.Error(w, "update unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		req, err := http.NewRequest("GET", info.Setup.URL, nil)
+		if err != nil {
+			http.Error(w, "update unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/octet-stream")
+		client := &http.Client{Timeout: 120 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			http.Error(w, "update unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer resp.Body.Close()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		io.Copy(w, resp.Body)
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
