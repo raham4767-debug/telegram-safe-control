@@ -1,0 +1,73 @@
+name: Test installer and runtime
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Runtime test with local relay
+        shell: pwsh
+        run: |
+          go build -o relay.exe ./server
+          go build -ldflags "-X main.defaultRelayURL=ws://127.0.0.1:8080/ws/device" -o TelegramSafeControl.exe .
+          $env:BOT_TOKEN = "test-token"
+          $env:PORT = "8080"
+          $env:LATEST_VERSION = "2.0.0"
+          $relay = Start-Process .\relay.exe -PassThru -WindowStyle Hidden
+          $ok = $false
+          foreach ($i in 1..20) {
+            try {
+              $h = Invoke-RestMethod http://127.0.0.1:8080/healthz -TimeoutSec 2
+              if ($h -eq "ok") { $ok = $true; break }
+            } catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $ok) { throw "Relay healthz fail" }
+          $ver = Invoke-RestMethod http://127.0.0.1:8080/version -TimeoutSec 5
+          if ("$ver" -ne "2.0.0") { throw "Version endpoint galat: $ver" }
+          $client = Start-Process .\TelegramSafeControl.exe -PassThru -WindowStyle Hidden -WorkingDirectory $PWD
+          Start-Sleep -Seconds 6
+          $log = Get-Content control.log -Raw
+          if ($log -notmatch "Relay se connect ho gaya") { throw "Client relay se connect nahi hua" }
+          Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue
+          Stop-Process -Id $relay.Id -Force -ErrorAction SilentlyContinue
+          Write-Host "Runtime test pass"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Installer test
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          go build -ldflags "-X main.defaultRelayURL=ws://127.0.0.1:8080/ws/device" -o dist/TelegramSafeControl.exe .
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
+          & $iscc installer.iss
+          Start-Process .\dist\TelegramSafeControl-Setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          $appDir = Join-Path $env:LOCALAPPDATA "TelegramSafeControl"
+          if (-not (Test-Path (Join-Path $appDir "TelegramSafeControl.exe"))) { throw "Exe install nahi hua" }
+          $runVal = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name TelegramSafeControl -ErrorAction SilentlyContinue).TelegramSafeControl
+          if (-not $runVal) { throw "Auto-start registry entry nahi mili" }
+          if (Test-Path (Join-Path $env:USERPROFILE "Desktop\Telegram Safe Control.lnk")) { throw "Desktop shortcut ban gaya" }
+          if (Test-Path (Join-Path $env:PUBLIC "Desktop\Telegram Safe Control.lnk")) { throw "Public desktop shortcut ban gaya" }
+          $un = Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" | Get-ItemProperty | Where-Object { $_.DisplayName -eq "Telegram Safe Control" }
+          if (-not $un) { throw "Uninstall entry nahi mili" }
+          Get-Process TelegramSafeControl -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -Seconds 1
+          Start-Process (Join-Path $appDir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          Start-Sleep -Seconds 2
+          if (Test-Path $appDir) { throw "Uninstall ke baad app folder bacha hai" }
+          $runAfter = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name TelegramSafeControl -ErrorAction SilentlyContinue).TelegramSafeControl
+          if ($runAfter) { throw "Uninstall ke baad auto-start entry bachi hai" }
+          Write-Host "Installer test pass"
