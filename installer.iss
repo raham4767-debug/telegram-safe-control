@@ -39,4 +39,4 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Type: filesandordirs; Name: "{app}"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait

@@ -15,6 +15,7 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -23,7 +24,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -264,9 +267,27 @@ func connectOnce() error {
 	}
 }
 
-// Runtime update check: relay se latest version puchta hai. Naya version
-// ho to window me bata deta hai; install user khud karta hai (private
-// repo se bina token ke secure auto-download nahi hota).
+func versionNewer(latest, current string) bool {
+	parse := func(v string) []int {
+		parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
+		out := make([]int, 3)
+		for i := 0; i < len(parts) && i < 3; i++ {
+			out[i], _ = strconv.Atoi(parts[i])
+		}
+		return out
+	}
+	l, c := parse(latest), parse(current)
+	for i := 0; i < 3; i++ {
+		if l[i] != c[i] {
+			return l[i] > c[i]
+		}
+	}
+	return false
+}
+
+// Runtime auto-update: relay se latest version puchta hai. Naya version
+// ho to Setup relay se download karke SHA256 verify karta hai, phir
+// silent install karke khud band ho jata hai taaki naya version chale.
 func checkUpdate() {
 	u, err := url.Parse(cfg.RelayURL)
 	if err != nil || u.Host == "" {
@@ -276,20 +297,64 @@ func checkUpdate() {
 	if u.Scheme == "ws" {
 		scheme = "http"
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(scheme + "://" + u.Host + "/version")
-	if err != nil {
+	base := scheme + "://" + u.Host
+	client := &http.Client{Timeout: 120 * time.Second}
+	getText := func(path string) (string, bool) {
+		resp, err := client.Get(base + path)
+		if err != nil {
+			return "", false
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return "", false
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 128))
+		if err != nil {
+			return "", false
+		}
+		return strings.TrimSpace(string(body)), true
+	}
+	latest, ok := getText("/version")
+	if !ok || !versionNewer(latest, appVersion) {
+		return
+	}
+	wantHash, ok := getText("/update/sha256")
+	if !ok || wantHash == "" {
+		log.Printf("Naya version %s available hai, lekin update verify nahi ho paya.", latest)
+		return
+	}
+	log.Printf("Naya version %s mil gaya. Update download kar raha hu...", latest)
+	resp, err := client.Get(base + "/update/setup.exe")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		log.Printf("Update download nahi ho paya.")
 		return
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	setupPath := filepath.Join(os.TempDir(), "TelegramSafeControl-Setup-"+latest+".exe")
+	f, err := os.Create(setupPath)
 	if err != nil {
 		return
 	}
-	latest := strings.TrimSpace(string(body))
-	if latest != "" && latest != appVersion {
-		log.Printf("Naya version %s available hai (abhi %s chal raha hai). Telegram Saved Messages se naya Setup install karo.", latest, appVersion)
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(f, h), resp.Body); err != nil {
+		f.Close()
+		return
 	}
+	f.Close()
+	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), wantHash) {
+		log.Printf("Update verify fail ho gaya, install nahi kiya.")
+		os.Remove(setupPath)
+		return
+	}
+	log.Printf("Update verify ho gaya. Naya version install ho raha hai...")
+	if err := exec.Command(setupPath, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART").Start(); err != nil {
+		log.Printf("Update install start nahi ho paya: %v", err)
+		return
+	}
+	os.Exit(0)
 }
 
 func main() {
