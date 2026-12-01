@@ -35,14 +35,23 @@ type wsMessage struct {
 	RequestID string `json:"request_id,omitempty"`
 	DeviceID  string `json:"device_id,omitempty"`
 	Name      string `json:"name,omitempty"`
+	Version   string `json:"version,omitempty"`
 	Text      string `json:"text,omitempty"`
 }
 
 type pcConn struct {
 	id      string
 	name    string
+	version string
 	conn    *websocket.Conn
 	writeMu sync.Mutex
+}
+
+func latestVersion() string {
+	if v := strings.TrimSpace(os.Getenv("LATEST_VERSION")); v != "" {
+		return v
+	}
+	return "2.0.0"
 }
 
 func (p *pcConn) send(msg wsMessage) error {
@@ -141,7 +150,7 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "PC"
 	}
-	pc := &pcConn{id: reg.DeviceID, name: name, conn: conn}
+	pc := &pcConn{id: reg.DeviceID, name: name, version: strings.TrimSpace(reg.Version), conn: conn}
 	pcsMu.Lock()
 	if old, ok := pcs[pc.id]; ok {
 		old.conn.Close()
@@ -150,6 +159,9 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 	pcsMu.Unlock()
 	log.Printf("PC connected: %s (%s)", pc.name, shortID(pc.id))
 	notifyOwner(fmt.Sprintf("PC connect ho gaya: %s (%s)\n/status bhej kar status dekho.", pc.name, shortID(pc.id)))
+	if pc.version != "" && pc.version != latestVersion() {
+		notifyOwner(fmt.Sprintf("Update available hai: %s par version %s chal raha hai, naya version %s hai. Telegram Saved Messages se naya Setup install karo.", pc.name, pc.version, latestVersion()))
+	}
 
 	go func() {
 		ticker := time.NewTicker(25 * time.Second)
@@ -262,7 +274,11 @@ func pcsText() string {
 	var b strings.Builder
 	b.WriteString("Connected PC:\n")
 	for _, p := range list {
-		fmt.Fprintf(&b, "- %s (%s)\n", p.name, shortID(p.id))
+		v := p.version
+		if v == "" {
+			v = "pata nahi"
+		}
+		fmt.Fprintf(&b, "- %s (%s) version %s\n", p.name, shortID(p.id), v)
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -378,6 +394,9 @@ func main() {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/device", wsHandler)
+	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, latestVersion())
+	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		io.WriteString(w, "ok")
