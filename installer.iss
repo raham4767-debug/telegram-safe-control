@@ -2,7 +2,7 @@
 ; Builds TelegramSafeControl-Setup.exe from dist\TelegramSafeControl.exe
 
 #define MyAppName "Telegram Safe Control"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.0.0"
 #define MyAppExeName "TelegramSafeControl.exe"
 
 [Setup]
@@ -20,6 +20,7 @@ SolidCompression=yes
 WizardStyle=modern
 DisableProgramGroupPage=yes
 UninstallDisplayName={#MyAppName}
+CreateUninstallRegKey=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -33,6 +34,9 @@ Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TelegramSafeControl"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifsilent

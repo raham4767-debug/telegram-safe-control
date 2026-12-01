@@ -35,6 +35,8 @@ import (
 // Build time par GitHub Actions RELAY_URL variable se set hota hai.
 var defaultRelayURL string
 
+const appVersion = "2.0.0"
+
 type Config struct {
 	RelayURL string `json:"relay_url"`
 	DeviceID string `json:"device_id"`
@@ -45,6 +47,7 @@ type wsMessage struct {
 	RequestID string `json:"request_id,omitempty"`
 	DeviceID  string `json:"device_id,omitempty"`
 	Name      string `json:"name,omitempty"`
+	Version   string `json:"version,omitempty"`
 	Text      string `json:"text,omitempty"`
 }
 
@@ -224,8 +227,8 @@ func statusText() string {
 		}
 		battLine = fmt.Sprintf("Battery: %d%% (%s)", ps.BatteryLifePercent, ac)
 	}
-	return fmt.Sprintf("PC online hai.\nPC: %s\nTime: %s\nUptime: %s\n%s\n%s",
-		hostname, time.Now().Format("2006-01-02 15:04:05"), uptime.Round(time.Minute), memLine, battLine)
+	return fmt.Sprintf("PC online hai.\nPC: %s\nVersion: %s\nTime: %s\nUptime: %s\n%s\n%s",
+		hostname, appVersion, time.Now().Format("2006-01-02 15:04:05"), uptime.Round(time.Minute), memLine, battLine)
 }
 
 func connectOnce() error {
@@ -237,7 +240,7 @@ func connectOnce() error {
 		return err
 	}
 	defer conn.Close()
-	if err := conn.WriteJSON(wsMessage{Type: "register", DeviceID: cfg.DeviceID, Name: hostname}); err != nil {
+	if err := conn.WriteJSON(wsMessage{Type: "register", DeviceID: cfg.DeviceID, Name: hostname, Version: appVersion}); err != nil {
 		return err
 	}
 	log.Printf("Relay se connect ho gaya. PC name: %s", hostname)
@@ -261,6 +264,34 @@ func connectOnce() error {
 	}
 }
 
+// Runtime update check: relay se latest version puchta hai. Naya version
+// ho to window me bata deta hai; install user khud karta hai (private
+// repo se bina token ke secure auto-download nahi hota).
+func checkUpdate() {
+	u, err := url.Parse(cfg.RelayURL)
+	if err != nil || u.Host == "" {
+		return
+	}
+	scheme := "https"
+	if u.Scheme == "ws" {
+		scheme = "http"
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Get(scheme + "://" + u.Host + "/version")
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	if err != nil {
+		return
+	}
+	latest := strings.TrimSpace(string(body))
+	if latest != "" && latest != appVersion {
+		log.Printf("Naya version %s available hai (abhi %s chal raha hai). Telegram Saved Messages se naya Setup install karo.", latest, appVersion)
+	}
+}
+
 func main() {
 	loadConfig()
 	setupLogging()
@@ -270,6 +301,14 @@ func main() {
 	fmt.Println(" Telegram par /status, /ping aur /help chalenge.")
 	fmt.Println(" Logs: is window me aur control.log me.")
 	fmt.Println("==============================================")
+	fmt.Println(" Version:", appVersion)
+
+	go func() {
+		for {
+			checkUpdate()
+			time.Sleep(6 * time.Hour)
+		}
+	}()
 
 	backoff := 2 * time.Second
 	for {
