@@ -1,0 +1,4 @@
+dist/
+*.exe
+config.json
+control.log
