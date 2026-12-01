@@ -36,9 +36,7 @@ Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
-Name: "{group}\Config kholo (config.json)"; Filename: "{app}\config.json"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\config.json"; Description: "config.json kholo aur token + chat ID daalo"; Flags: shellexec postinstall skipifsilent unchecked
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} chalao"; Flags: nowait postinstall skipifsilent unchecked

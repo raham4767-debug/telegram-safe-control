@@ -1,19 +1,21 @@
 //go:build windows
 
-// Telegram Safe Control
+// Telegram Safe Control (PC client)
 //
-// A visible, consent-based personal PC status helper for the owner's own
-// Telegram chat. Safety boundaries are deliberate and fixed in code:
-//   - The console window stays visible; closing it stops the bot.
-//   - Only one authorized chat ID (set locally in config.json) is obeyed.
-//   - Only three read-only commands exist: /status, /ping and /help.
-//     There is no PC control action, no remote shell, no screenshot,
-//     no keylogging, no file access, and no hidden mode.
-//   - Every command is logged to the console and to control.log.
+// Sirf exe run karna hai. Is exe me koi Telegram token, chat ID ya
+// pairing code nahi hai: exe relay server se connect hota hai, aur
+// relay (jiske paas bot token server-side hota hai) Telegram commands
+// ko connected PCs tak bhejta hai. Sirf read-only status replies jate
+// hain (/status, /ping, /help relay par handle hote hain). Koi PC
+// control action, screenshot, keylog, file access ya hidden mode nahi
+// hai. Window visible rehti hai; band karte hi PC disconnect ho jata
+// hai. Har action window me aur control.log me log hota hai.
 package main
 
 import (
 	"bufio"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,53 +28,38 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/gorilla/websocket"
 )
 
+// Build time par GitHub Actions RELAY_URL variable se set hota hai.
+var defaultRelayURL string
+
 type Config struct {
-	BotToken         string `json:"bot_token"`
-	AuthorizedChatID int64  `json:"authorized_chat_id"`
+	RelayURL string `json:"relay_url"`
+	DeviceID string `json:"device_id"`
 }
 
-type tgResponse struct {
-	OK          bool            `json:"ok"`
-	Description string          `json:"description"`
-	Result      json.RawMessage `json:"result"`
-}
-
-type tgUser struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username"`
-}
-
-type tgChat struct {
-	ID int64 `json:"id"`
-}
-
-type tgMessage struct {
-	MessageID int64  `json:"message_id"`
-	From      tgUser `json:"from"`
-	Chat      tgChat `json:"chat"`
-	Text      string `json:"text"`
-}
-
-type tgUpdate struct {
-	UpdateID int64      `json:"update_id"`
-	Message  *tgMessage `json:"message"`
+type wsMessage struct {
+	Type      string `json:"type"`
+	RequestID string `json:"request_id,omitempty"`
+	DeviceID  string `json:"device_id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Text      string `json:"text,omitempty"`
 }
 
 var (
-	cfg             Config
-	httpClient      = &http.Client{Timeout: 40 * time.Second}
-	exeDir          string
-	configPath      string
-	connectDeadline time.Time
-	user32          = syscall.NewLazyDLL("user32.dll")
-	kernel32        = syscall.NewLazyDLL("kernel32.dll")
-	procMsgBox      = user32.NewProc("MessageBoxW")
-	procTick64      = kernel32.NewProc("GetTickCount64")
-	procMemStat     = kernel32.NewProc("GlobalMemoryStatusEx")
-	procPower       = kernel32.NewProc("GetSystemPowerStatus")
-	procConTitle    = kernel32.NewProc("SetConsoleTitleW")
+	cfg          Config
+	configPath   string
+	exeDir       string
+	hostname     string
+	user32       = syscall.NewLazyDLL("user32.dll")
+	kernel32     = syscall.NewLazyDLL("kernel32.dll")
+	procMsgBox   = user32.NewProc("MessageBoxW")
+	procTick64   = kernel32.NewProc("GetTickCount64")
+	procMemStat  = kernel32.NewProc("GlobalMemoryStatusEx")
+	procPower    = kernel32.NewProc("GetSystemPowerStatus")
+	procConTitle = kernel32.NewProc("SetConsoleTitleW")
 )
 
 const (
@@ -81,13 +68,6 @@ const (
 	mbTopMost       = 0x00040000
 	mbSetForeground = 0x00010000
 )
-
-func sanitize(s string) string {
-	if cfg.BotToken != "" {
-		s = strings.ReplaceAll(s, cfg.BotToken, "***")
-	}
-	return s
-}
 
 func utf16Ptr(s string) *uint16 {
 	p, err := syscall.UTF16PtrFromString(s)
@@ -110,47 +90,49 @@ func pauseAndExit(msg string) {
 	os.Exit(1)
 }
 
-func apiURL(method string) string {
-	return "https://api.telegram.org/bot" + cfg.BotToken + "/" + method
-}
-
-func apiCall(method string, form url.Values, out any) error {
-	resp, err := httpClient.PostForm(apiURL(method), form)
-	if err != nil {
-		return fmt.Errorf("%s", sanitize(err.Error()))
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+func saveConfig() error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	var tr tgResponse
-	if err := json.Unmarshal(body, &tr); err != nil {
-		return fmt.Errorf("bad Telegram response")
-	}
-	if !tr.OK {
-		return fmt.Errorf("Telegram error: %s", tr.Description)
-	}
-	if out != nil {
-		return json.Unmarshal(tr.Result, out)
-	}
-	return nil
+	return os.WriteFile(configPath, append(data, '\n'), 0o600)
 }
 
-func sendMessage(text string) {
-	sendMessageTo(cfg.AuthorizedChatID, text)
+func normalizeRelayURL(input string) (string, error) {
+	s := strings.TrimSpace(input)
+	if s == "" {
+		return "", fmt.Errorf("khali URL")
+	}
+	if strings.HasPrefix(s, "https://") {
+		s = "wss://" + strings.TrimPrefix(s, "https://")
+	} else if strings.HasPrefix(s, "http://") {
+		s = "ws://" + strings.TrimPrefix(s, "http://")
+	} else if !strings.HasPrefix(s, "ws://") && !strings.HasPrefix(s, "wss://") {
+		s = "wss://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("galat URL")
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = "/ws/device"
+	}
+	return u.String(), nil
 }
 
-func sendMessageTo(chatID int64, text string) {
-	if len(text) > 3900 {
-		text = text[:3900]
+func promptRelayURL() {
+	fmt.Println("Relay server ka URL paste karke Enter dabao (jaise https://tumhara-relay.onrender.com):")
+	reader := bufio.NewReader(os.Stdin)
+	line, _ := reader.ReadString('\n')
+	normalized, err := normalizeRelayURL(line)
+	if err != nil {
+		pauseAndExit("Relay URL galat hai. Exe dobara chalakar sahi URL paste karo.")
 	}
-	form := url.Values{}
-	form.Set("chat_id", fmt.Sprintf("%d", chatID))
-	form.Set("text", text)
-	if err := apiCall("sendMessage", form, nil); err != nil {
-		log.Printf("sendMessage failed: %v", err)
+	cfg.RelayURL = normalized
+	if err := saveConfig(); err != nil {
+		pauseAndExit("Relay URL save nahi ho paya: " + err.Error())
 	}
+	fmt.Println("Relay URL save ho gaya.")
 }
 
 func loadConfig() {
@@ -166,53 +148,28 @@ func loadConfig() {
 			pauseAndExit("config.json galat hai. config.json delete karke exe dobara chalao.\n\n" + err.Error())
 		}
 	}
-	if cfg.BotToken == "" || cfg.BotToken == "PASTE_BOTFATHER_TOKEN_HERE" {
-		promptForToken("Pehli baar setup: BotFather wala bot token yahan paste karke Enter dabao:")
+	if strings.TrimSpace(cfg.RelayURL) == "" {
+		cfg.RelayURL = defaultRelayURL
 	}
-	// authorized_chat_id 0 ho to auto-connect mode chalega: exe start hone
-	// ke 10 minute ke andar pehla message bhejne wali chat connect ho
-	// jayegi aur uski chat ID apne aap save ho jayegi. Koi code nahi chahiye.
-}
-
-func promptForToken(prompt string) {
-	fmt.Println(prompt)
-	reader := bufio.NewReader(os.Stdin)
-	line, _ := reader.ReadString('\n')
-	token := strings.TrimSpace(line)
-	if token == "" {
-		pauseAndExit("Token khali hai. Exe dobara chalakar token paste karo.")
+	if strings.TrimSpace(cfg.RelayURL) == "" {
+		promptRelayURL()
+	} else if normalized, err := normalizeRelayURL(cfg.RelayURL); err == nil {
+		cfg.RelayURL = normalized
 	}
-	cfg.BotToken = token
+	if cfg.DeviceID == "" {
+		var b [16]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			pauseAndExit("Device ID nahi ban payi.")
+		}
+		cfg.DeviceID = hex.EncodeToString(b[:])
+	}
 	if err := saveConfig(); err != nil {
-		pauseAndExit("Token save nahi ho paya: " + err.Error())
+		pauseAndExit("config.json save nahi ho paya: " + err.Error())
 	}
-	fmt.Println("Token save ho gaya. Ye token sirf is PC par config.json me hai.")
-}
-
-func saveConfig() error {
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
+	hostname, _ = os.Hostname()
+	if hostname == "" {
+		hostname = "PC"
 	}
-	return os.WriteFile(configPath, append(data, '\n'), 0o600)
-}
-
-func tryAutoConnect(msg *tgMessage) bool {
-	if time.Now().After(connectDeadline) {
-		log.Printf("Connect window band hone ke baad chat %d ka message ignore kiya", msg.Chat.ID)
-		sendMessageTo(msg.Chat.ID, "Connect window band ho gaya hai. PC par exe restart karke phir /start bhejo.")
-		return false
-	}
-	cfg.AuthorizedChatID = msg.Chat.ID
-	if err := saveConfig(); err != nil {
-		log.Printf("Auto-connect save failed: %v", err)
-		sendMessageTo(msg.Chat.ID, "Connect save nahi ho paya. PC par config.json check karo.")
-		cfg.AuthorizedChatID = 0
-		return false
-	}
-	log.Printf("Chat %d auto-connect ho gayi", msg.Chat.ID)
-	sendMessage("Connect ho gaya.")
-	return true
 }
 
 func setupLogging() {
@@ -249,7 +206,6 @@ type systemPowerStatus struct {
 }
 
 func statusText() string {
-	host, _ := os.Hostname()
 	tick, _, _ := procTick64.Call()
 	uptime := time.Duration(tick) * time.Millisecond
 	var mem memoryStatusEx
@@ -269,50 +225,39 @@ func statusText() string {
 		battLine = fmt.Sprintf("Battery: %d%% (%s)", ps.BatteryLifePercent, ac)
 	}
 	return fmt.Sprintf("PC online hai.\nPC: %s\nTime: %s\nUptime: %s\n%s\n%s",
-		host, time.Now().Format("2006-01-02 15:04:05"), uptime.Round(time.Minute), memLine, battLine)
+		hostname, time.Now().Format("2006-01-02 15:04:05"), uptime.Round(time.Minute), memLine, battLine)
 }
 
-func helpText() string {
-	return "Telegram Safe Control commands:\n" +
-		"/status - PC online, RAM, battery\n" +
-		"/ping - bot alive check\n" +
-		"/help - ye list"
-}
-
-func handleMessage(msg *tgMessage) {
-	text := strings.TrimSpace(msg.Text)
-	if text == "" {
-		return
+func connectOnce() error {
+	header := http.Header{}
+	header.Set("X-Device-ID", cfg.DeviceID)
+	header.Set("X-Device-Name", hostname)
+	conn, _, err := websocket.DefaultDialer.Dial(cfg.RelayURL, header)
+	if err != nil {
+		return err
 	}
-	fields := strings.Fields(text)
-	if cfg.AuthorizedChatID == 0 {
-		if !tryAutoConnect(msg) {
-			return
+	defer conn.Close()
+	if err := conn.WriteJSON(wsMessage{Type: "register", DeviceID: cfg.DeviceID, Name: hostname}); err != nil {
+		return err
+	}
+	log.Printf("Relay se connect ho gaya. PC name: %s", hostname)
+	log.Printf("Telegram par bot ko /start bhejo, phir /status se status dekho.")
+	for {
+		var msg wsMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			return err
 		}
-	}
-	if msg.Chat.ID != cfg.AuthorizedChatID {
-		log.Printf("Unauthorized chat %d ka message ignore kiya", msg.Chat.ID)
-		return
-	}
-	if !strings.HasPrefix(text, "/") {
-		sendMessage("Command samajh nahi aaya. /help bhejo.")
-		return
-	}
-	cmd := strings.ToLower(fields[0])
-	if i := strings.Index(cmd, "@"); i >= 0 {
-		cmd = cmd[:i]
-	}
-	log.Printf("Command mila: %s", cmd)
-
-	switch cmd {
-	case "/start", "/help":
-		sendMessage(helpText())
-	case "/ping":
-		sendMessage("Pong. PC par bot window chal rahi hai. Time: " + time.Now().Format("15:04:05"))
-	case "/status":
-		sendMessage(statusText())
-	default:
-		sendMessage("Ye command available nahi hai.\n\n" + helpText())
+		switch msg.Type {
+		case "status_request":
+			log.Printf("Status request aayi")
+			if err := conn.WriteJSON(wsMessage{Type: "status", RequestID: msg.RequestID, Text: statusText()}); err != nil {
+				return err
+			}
+		case "ping":
+			if err := conn.WriteJSON(wsMessage{Type: "pong", RequestID: msg.RequestID, Text: "Pong. " + hostname + " online hai."}); err != nil {
+				return err
+			}
+		}
 	}
 }
 
@@ -321,50 +266,23 @@ func main() {
 	setupLogging()
 	fmt.Println("==============================================")
 	fmt.Println(" Telegram Safe Control")
-	fmt.Println(" Ye window visible rahegi. Window band = bot band.")
-	fmt.Println(" Sirf /status, /ping aur /help commands hain.")
-	fmt.Println(" Connect hone ke baad sirf tumhari chat obey hogi.")
+	fmt.Println(" Sirf ye exe run karna hai. Window band = PC disconnect.")
+	fmt.Println(" Telegram par /status, /ping aur /help chalenge.")
 	fmt.Println(" Logs: is window me aur control.log me.")
 	fmt.Println("==============================================")
 
-	var me tgUser
-	for attempt := 0; ; attempt++ {
-		err := apiCall("getMe", url.Values{}, &me)
-		if err == nil {
-			break
-		}
-		log.Printf("Bot connect nahi hua: %v", err)
-		if attempt >= 2 {
-			pauseAndExit("Telegram bot se connect nahi ho paya. Token aur internet check karke exe dobara chalao.")
-		}
-		promptForToken("Token galat lag raha hai. BotFather se sahi token paste karke Enter dabao:")
-	}
-	log.Printf("Bot connected: @%s", me.Username)
-	if cfg.AuthorizedChatID == 0 {
-		connectDeadline = time.Now().Add(10 * time.Minute)
-		log.Printf("Auto-connect mode: 10 minute ke andar Telegram par bot ko /start bhejo")
-		fmt.Printf("\nAuto-connect ready hai. 10 minute ke andar Telegram par bot ko /start bhejo.\n\n")
-	} else {
-		log.Printf("Authorized chat ID set hai. Commands ke liye Telegram par /help bhejo.")
-	}
-
-	var offset int64
+	backoff := 2 * time.Second
 	for {
-		form := url.Values{}
-		form.Set("timeout", "25")
-		form.Set("offset", fmt.Sprintf("%d", offset))
-		form.Set("allowed_updates", `["message"]`)
-		var updates []tgUpdate
-		if err := apiCall("getUpdates", form, &updates); err != nil {
-			log.Printf("getUpdates failed, retry in 3s: %v", err)
-			time.Sleep(3 * time.Second)
-			continue
+		start := time.Now()
+		err := connectOnce()
+		if time.Since(start) > 30*time.Second {
+			backoff = 2 * time.Second
 		}
-		for _, u := range updates {
-			offset = u.UpdateID + 1
-			if u.Message != nil {
-				handleMessage(u.Message)
-			}
+		log.Printf("Relay connection band: %v. %s me dobara try kar raha hu...", err, backoff)
+		time.Sleep(backoff)
+		backoff *= 2
+		if backoff > 30*time.Second {
+			backoff = 30 * time.Second
 		}
 	}
 }

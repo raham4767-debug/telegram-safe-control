@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: telegram-safe-control-relay
+    env: go
+    buildCommand: go build -o relay ./server
+    startCommand: ./relay
+    healthCheckPath: /healthz
+    envVars:
+      - key: BOT_TOKEN
+        sync: false

@@ -1,50 +1,58 @@
 # Telegram Safe Control
 
-Apne hi Windows PC ke liye ek visible Telegram status bot.
-PC par sirf exe run karna hai; window band karte hi bot band ho jata hai.
-Isme PC control ka koi action nahi hai — sirf status milta hai.
+Ek Telegram bot, multiple PC. Har PC par sirf exe run karna hai — exe me
+koi token, chat ID ya pairing code nahi hai. Bot token sirf relay server
+par hota hai; PCs relay se connect hote hain aur sirf status bhejte hain.
+Koi PC control action, screenshot, keylog ya file access nahi hai.
 
 ## Features
 
-Connect hone ke baad Telegram par sirf tumhari chat se ye 3 commands chalenge:
+Telegram par sirf owner chat se ye commands chalenge:
 
-- `/status` - PC online hai ya nahi, PC name, time, uptime, RAM aur battery
-- `/ping` - bot alive hai ya nahi
+- `/pcs` - connected PC list
+- `/status` - sab PC ka status (PC name, time, uptime, RAM, battery)
+- `/status <pc-name>` - ek PC ka status
+- `/ping` - bot/relay alive hai ya nahi
 - `/help` - commands ki list
 
-Har command PC ki window me aur `control.log` file me log hota hai.
+Har PC par window visible rehti hai; window band karte hi wo PC disconnect ho jata hai. Har action PC ki window me aur `control.log` me log hota hai.
 
-## Tg bot ke liye kya kya chahiye
+## Setup (ek baar)
 
-1. Telegram me `@BotFather` se apna bot banao aur uska token lo. Token kisi ke saath share mat karo, chat me mat bhejo.
-2. Windows PC par internet hona chahiye.
+### 1. Bot banao
 
-Chat ID ya pairing code manually daalne ki zaroorat nahi hai. Config file kholne ki bhi zaroorat nahi hai.
+Telegram me `@BotFather` se bot banao aur token lo. Token chat me mat bhejo aur exe me mat daalo; token sirf relay server par lagega. Galti se token chat me bhej diya ho to BotFather se `/revoke` karke naya token banao.
 
-## Setup
+### 2. Relay server deploy karo (Render)
 
-1. Installer chalao.
-2. `TelegramSafeControl.exe` chalao. Sirf pehli baar window me BotFather wala token paste karke Enter dabao; token PC par apne aap save ho jayega.
-3. Telegram par apne bot ko `/start` bhejo. Tumhari chat apne aap connect ho jayegi. Telegram ka rule hai ki bot pehle message nahi bhej sakta, isliye ek baar `/start` bhejna zaroori hai.
-4. Ab `/help` bhej kar commands dekho.
+1. Render par is repo se Blueprint deploy karo (`render.yaml` repo me hai), ya manually Web Service banao: build command `go build -o relay ./server`, start command `./relay`.
+2. Render service ke Environment me `BOT_TOKEN` naam ka variable add karke naya bot token daalo.
+3. Deploy ke baad relay ka URL milega, jaise `https://telegram-safe-control-relay.onrender.com`. `/healthz` kholne par `ok` aana chahiye.
 
-Uske baad har baar PC par sirf exe run karna hai, aur kuch nahi.
+### 3. Relay URL exe me daalo
 
-Band karne ke liye PC par window close karo ya Ctrl+C dabao. Dobara connect karna ho to `config.json` me `authorized_chat_id` ko `0` karke exe dobara chalao aur 10 minute ke andar `/start` bhejo. Token badalna ho to `config.json` delete karke exe dobara chalao; window me naya token paste karne ko bolega.
+GitHub repo ke Settings → Secrets and variables → Actions → Variables me `RELAY_URL` naam ka variable add karke relay URL daalo, phir workflow dobara chalao. Naya installer exe me relay URL pehle se hoga. Relay URL secret nahi hai; token kabhi repo ya exe me mat daalo.
+
+### 4. Har PC par sirf exe run karo
+
+1. Installer chalao aur `TelegramSafeControl.exe` run karo. Bas, PC relay se connect ho jayega.
+2. Telegram par bot ko ek baar `/start` bhejo (bot pehle message nahi bhej sakta). Pehla `/start` tumhari chat ko owner bana deta hai.
+3. `/pcs` aur `/status` bhej kar sab PC dekho.
+
+Relay URL badalna ho to PC par `config.json` delete karke exe dobara chalao; window me naya relay URL paste karne ko bolega.
 
 ## Safety notes
 
-- Sirf apne PC par chalao.
-- Token exe ke andar nahi hota; pehli baar paste karne par sirf tumhare PC ki `config.json` me save hota hai. Token kabhi chat me mat bhejo; galti se bhej diya ho to BotFather se `/revoke` karke naya token banao.
+- Token sirf relay server ke environment me rehta hai; exe, repo aur installer me token nahi hota.
+- Sirf owner chat ke commands obey hote hain; baaki sab ignore hote hain.
+- PCs sirf status bhejte hain; relay se PC par koi control action nahi jata.
 - App auto-start nahi hota; har baar tumhe khud chalana padega.
-- Connect hone ke baad sirf tumhari chat ke commands obey hote hain; baaki sab ignore hote hain.
-- Auto-connect sirf exe start hone ke 10 minute ke andar hota hai, taaki baad me koi aur chat connect na ho jaye.
 
 ## Build (GitHub Actions)
 
 Repo me push karne par `.github/workflows/build.yml` Windows runner par:
 
-1. Go se `TelegramSafeControl.exe` build karta hai
+1. Go se `TelegramSafeControl.exe` build karta hai (`RELAY_URL` variable ke saath)
 2. Inno Setup se `TelegramSafeControl-Setup.exe` installer banata hai
 3. Dono files ko workflow artifact ke roop me upload karta hai
 4. `v*` tag push karne par GitHub Release me bhi attach karta hai
