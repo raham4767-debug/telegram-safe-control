@@ -13,6 +13,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -60,16 +62,19 @@ type tgUpdate struct {
 }
 
 var (
-	cfg          Config
-	httpClient   = &http.Client{Timeout: 40 * time.Second}
-	exeDir       string
-	user32       = syscall.NewLazyDLL("user32.dll")
-	kernel32     = syscall.NewLazyDLL("kernel32.dll")
-	procMsgBox   = user32.NewProc("MessageBoxW")
-	procTick64   = kernel32.NewProc("GetTickCount64")
-	procMemStat  = kernel32.NewProc("GlobalMemoryStatusEx")
-	procPower    = kernel32.NewProc("GetSystemPowerStatus")
-	procConTitle = kernel32.NewProc("SetConsoleTitleW")
+	cfg             Config
+	httpClient      = &http.Client{Timeout: 40 * time.Second}
+	exeDir          string
+	configPath      string
+	pairingCode     string
+	pairingAttempts int
+	user32          = syscall.NewLazyDLL("user32.dll")
+	kernel32        = syscall.NewLazyDLL("kernel32.dll")
+	procMsgBox      = user32.NewProc("MessageBoxW")
+	procTick64      = kernel32.NewProc("GetTickCount64")
+	procMemStat     = kernel32.NewProc("GlobalMemoryStatusEx")
+	procPower       = kernel32.NewProc("GetSystemPowerStatus")
+	procConTitle    = kernel32.NewProc("SetConsoleTitleW")
 )
 
 const (
@@ -135,11 +140,15 @@ func apiCall(method string, form url.Values, out any) error {
 }
 
 func sendMessage(text string) {
+	sendMessageTo(cfg.AuthorizedChatID, text)
+}
+
+func sendMessageTo(chatID int64, text string) {
 	if len(text) > 3900 {
 		text = text[:3900]
 	}
 	form := url.Values{}
-	form.Set("chat_id", fmt.Sprintf("%d", cfg.AuthorizedChatID))
+	form.Set("chat_id", fmt.Sprintf("%d", chatID))
 	form.Set("text", text)
 	if err := apiCall("sendMessage", form, nil); err != nil {
 		log.Printf("sendMessage failed: %v", err)
@@ -152,8 +161,8 @@ func loadConfig() {
 		pauseAndExit("Exe path nahi mila.")
 	}
 	exeDir = filepath.Dir(exe)
-	path := filepath.Join(exeDir, "config.json")
-	data, err := os.ReadFile(path)
+	configPath = filepath.Join(exeDir, "config.json")
+	data, err := os.ReadFile(configPath)
 	if err != nil {
 		pauseAndExit("config.json nahi mili.\n\nconfig.example.json ko copy karke config.json banao, phir usme apna BotFather token aur apni chat ID daalo. Token kisi ke saath share mat karo.")
 	}
@@ -163,9 +172,57 @@ func loadConfig() {
 	if cfg.BotToken == "" || cfg.BotToken == "PASTE_BOTFATHER_TOKEN_HERE" {
 		pauseAndExit("config.json me bot_token daalo (BotFather se milega).")
 	}
-	if cfg.AuthorizedChatID == 0 {
-		pauseAndExit("config.json me authorized_chat_id daalo (tumhari apni Telegram chat ID).")
+	// authorized_chat_id 0 ho to pairing mode chalega: PC window me code
+	// dikhega aur /pair <code> se chat ID apne aap save ho jayegi.
+}
+
+func generatePairingCode() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "000000"
 	}
+	n := binary.BigEndian.Uint32(b[:])
+	return fmt.Sprintf("%06d", 100000+n%900000)
+}
+
+func saveConfig() error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(configPath, append(data, '\n'), 0o600)
+}
+
+func handlePairing(msg *tgMessage, fields []string) {
+	cmd := strings.ToLower(fields[0])
+	if i := strings.Index(cmd, "@"); i >= 0 {
+		cmd = cmd[:i]
+	}
+	if cmd != "/pair" {
+		sendMessageTo(msg.Chat.ID, "Pehle pair karo. PC window me dikh raha code bhejo: /pair <code>")
+		return
+	}
+	if len(fields) < 2 || fields[1] != pairingCode {
+		pairingAttempts++
+		log.Printf("Galat pairing attempt chat %d se (%d)", msg.Chat.ID, pairingAttempts)
+		if pairingAttempts >= 5 {
+			pairingCode = generatePairingCode()
+			pairingAttempts = 0
+			log.Printf("Bahut galat attempts. Naya pairing code: %s", pairingCode)
+			fmt.Printf("\nNaya pairing code: %s\n", pairingCode)
+		}
+		sendMessageTo(msg.Chat.ID, "Pairing code galat hai. PC window wala code bhejo: /pair <code>")
+		return
+	}
+	cfg.AuthorizedChatID = msg.Chat.ID
+	if err := saveConfig(); err != nil {
+		log.Printf("Pairing save failed: %v", err)
+		sendMessageTo(msg.Chat.ID, "Pair save nahi ho paya. PC par config.json check karo.")
+		cfg.AuthorizedChatID = 0
+		return
+	}
+	log.Printf("Chat %d pair ho gayi", msg.Chat.ID)
+	sendMessage("Pair ho gaya. Ab /help bhejo.")
 }
 
 func setupLogging() {
@@ -233,19 +290,23 @@ func helpText() string {
 }
 
 func handleMessage(msg *tgMessage) {
-	if msg.Chat.ID != cfg.AuthorizedChatID {
-		log.Printf("Unauthorized chat %d ka message ignore kiya", msg.Chat.ID)
-		return
-	}
 	text := strings.TrimSpace(msg.Text)
 	if text == "" {
+		return
+	}
+	fields := strings.Fields(text)
+	if cfg.AuthorizedChatID == 0 {
+		handlePairing(msg, fields)
+		return
+	}
+	if msg.Chat.ID != cfg.AuthorizedChatID {
+		log.Printf("Unauthorized chat %d ka message ignore kiya", msg.Chat.ID)
 		return
 	}
 	if !strings.HasPrefix(text, "/") {
 		sendMessage("Command samajh nahi aaya. /help bhejo.")
 		return
 	}
-	fields := strings.Fields(text)
 	cmd := strings.ToLower(fields[0])
 	if i := strings.Index(cmd, "@"); i >= 0 {
 		cmd = cmd[:i]
@@ -271,7 +332,7 @@ func main() {
 	fmt.Println(" Telegram Safe Control")
 	fmt.Println(" Ye window visible rahegi. Window band = bot band.")
 	fmt.Println(" Sirf /status, /ping aur /help commands hain.")
-	fmt.Println(" Sirf config.json wali authorized chat ID obey hogi.")
+	fmt.Println(" Pair hone ke baad sirf tumhari chat obey hogi.")
 	fmt.Println(" Logs: is window me aur control.log me.")
 	fmt.Println("==============================================")
 
@@ -280,7 +341,13 @@ func main() {
 		pauseAndExit("Telegram bot se connect nahi ho paya. Token aur internet check karo.\n\n" + sanitize(err.Error()))
 	}
 	log.Printf("Bot connected: @%s", me.Username)
-	log.Printf("Authorized chat ID set hai. Commands ke liye Telegram par /help bhejo.")
+	if cfg.AuthorizedChatID == 0 {
+		pairingCode = generatePairingCode()
+		log.Printf("Pairing mode: Telegram par bot ko /pair %s bhejo", pairingCode)
+		fmt.Printf("\nPairing code: %s\nTelegram par bot ko /pair %s bhejo\n\n", pairingCode, pairingCode)
+	} else {
+		log.Printf("Authorized chat ID set hai. Commands ke liye Telegram par /help bhejo.")
+	}
 
 	var offset int64
 	for {

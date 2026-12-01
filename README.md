@@ -6,7 +6,7 @@ Isme PC control ka koi action nahi hai — sirf status milta hai.
 
 ## Features
 
-Telegram par sirf config me di gayi authorized chat ID se ye 3 commands chalenge:
+Pair hone ke baad Telegram par sirf tumhari chat se ye 3 commands chalenge:
 
 - `/status` - PC online hai ya nahi, PC name, time, uptime, RAM aur battery
 - `/ping` - bot alive hai ya nahi
@@ -17,27 +17,27 @@ Har command PC ki window me aur `control.log` file me log hota hai.
 ## Tg bot ke liye kya kya chahiye
 
 1. Telegram me `@BotFather` se apna bot banao aur uska token lo. Token kisi ke saath share mat karo, chat me mat bhejo.
-2. Apni Telegram chat ID pata karo, jaise `@userinfobot` ko message karke.
-3. Apne bot ko Telegram par `/start` bhejo.
-4. Windows PC par internet hona chahiye.
+2. Apne bot ko Telegram par `/start` bhejo.
+3. Windows PC par internet hona chahiye.
+
+Chat ID manually pata karne ki zaroorat nahi hai; pairing code se chat apne aap pair ho jati hai.
 
 ## Setup
 
 1. Installer chalao, ya zip extract karke ek folder me rakho.
-2. Install folder me `config.json` kholo (installer pehli baar `config.example.json` se bana deta hai):
-   - `bot_token` me apna BotFather token daalo
-   - `authorized_chat_id` me apni chat ID daalo
-3. `TelegramSafeControl.exe` chalao. Window me "Bot connected" aana chahiye.
-4. Telegram par apne bot ko `/help` bhejo.
+2. Install folder me `config.json` kholo (installer pehli baar `config.example.json` se bana deta hai) aur sirf `bot_token` me apna BotFather token daalo. `authorized_chat_id` ko `0` hi rehne do.
+3. `TelegramSafeControl.exe` chalao. Window me "Bot connected" aur ek pairing code dikhega.
+4. Telegram par apne bot ko `/pair <code>` bhejo, jahan `<code>` PC window wala code hai. Pair hote hi chat ID `config.json` me apne aap save ho jayegi.
+5. Ab `/help` bhej kar commands dekho.
 
-Band karne ke liye PC par window close karo ya Ctrl+C dabao.
+Band karne ke liye PC par window close karo ya Ctrl+C dabao. Dobara pair karna ho to `config.json` me `authorized_chat_id` ko `0` karke exe dobara chalao.
 
 ## Safety notes
 
 - Sirf apne PC par chalao.
-- `config.json` me token hota hai; is file ko GitHub par upload ya share mat karo.
+- `config.json` me token hota hai; is file ko GitHub par upload ya share mat karo. Token kabhi chat me mat bhejo; galti se bhej diya ho to BotFather se `/revoke` karke naya token banao.
 - App auto-start nahi hota; har baar tumhe khud chalana padega.
-- Sirf authorized chat ID ke commands obey hote hain; baaki sab ignore hote hain.
+- Pair hone ke baad sirf tumhari chat ke commands obey hote hain; baaki sab ignore hote hain.
 
 ## Build (GitHub Actions)
 
