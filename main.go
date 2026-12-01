@@ -13,8 +13,7 @@
 package main
 
 import (
-	"crypto/rand"
-	"encoding/binary"
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -66,8 +65,7 @@ var (
 	httpClient      = &http.Client{Timeout: 40 * time.Second}
 	exeDir          string
 	configPath      string
-	pairingCode     string
-	pairingAttempts int
+	connectDeadline time.Time
 	user32          = syscall.NewLazyDLL("user32.dll")
 	kernel32        = syscall.NewLazyDLL("kernel32.dll")
 	procMsgBox      = user32.NewProc("MessageBoxW")
@@ -163,26 +161,32 @@ func loadConfig() {
 	exeDir = filepath.Dir(exe)
 	configPath = filepath.Join(exeDir, "config.json")
 	data, err := os.ReadFile(configPath)
-	if err != nil {
-		pauseAndExit("config.json nahi mili.\n\nconfig.example.json ko copy karke config.json banao, phir usme apna BotFather token aur apni chat ID daalo. Token kisi ke saath share mat karo.")
-	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		pauseAndExit("config.json galat hai: " + err.Error())
+	if err == nil {
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			pauseAndExit("config.json galat hai. config.json delete karke exe dobara chalao.\n\n" + err.Error())
+		}
 	}
 	if cfg.BotToken == "" || cfg.BotToken == "PASTE_BOTFATHER_TOKEN_HERE" {
-		pauseAndExit("config.json me bot_token daalo (BotFather se milega).")
+		promptForToken("Pehli baar setup: BotFather wala bot token yahan paste karke Enter dabao:")
 	}
-	// authorized_chat_id 0 ho to pairing mode chalega: PC window me code
-	// dikhega aur /pair <code> se chat ID apne aap save ho jayegi.
+	// authorized_chat_id 0 ho to auto-connect mode chalega: exe start hone
+	// ke 10 minute ke andar pehla message bhejne wali chat connect ho
+	// jayegi aur uski chat ID apne aap save ho jayegi. Koi code nahi chahiye.
 }
 
-func generatePairingCode() string {
-	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "000000"
+func promptForToken(prompt string) {
+	fmt.Println(prompt)
+	reader := bufio.NewReader(os.Stdin)
+	line, _ := reader.ReadString('\n')
+	token := strings.TrimSpace(line)
+	if token == "" {
+		pauseAndExit("Token khali hai. Exe dobara chalakar token paste karo.")
 	}
-	n := binary.BigEndian.Uint32(b[:])
-	return fmt.Sprintf("%06d", 100000+n%900000)
+	cfg.BotToken = token
+	if err := saveConfig(); err != nil {
+		pauseAndExit("Token save nahi ho paya: " + err.Error())
+	}
+	fmt.Println("Token save ho gaya. Ye token sirf is PC par config.json me hai.")
 }
 
 func saveConfig() error {
@@ -193,36 +197,22 @@ func saveConfig() error {
 	return os.WriteFile(configPath, append(data, '\n'), 0o600)
 }
 
-func handlePairing(msg *tgMessage, fields []string) {
-	cmd := strings.ToLower(fields[0])
-	if i := strings.Index(cmd, "@"); i >= 0 {
-		cmd = cmd[:i]
-	}
-	if cmd != "/pair" {
-		sendMessageTo(msg.Chat.ID, "Pehle pair karo. PC window me dikh raha code bhejo: /pair <code>")
-		return
-	}
-	if len(fields) < 2 || fields[1] != pairingCode {
-		pairingAttempts++
-		log.Printf("Galat pairing attempt chat %d se (%d)", msg.Chat.ID, pairingAttempts)
-		if pairingAttempts >= 5 {
-			pairingCode = generatePairingCode()
-			pairingAttempts = 0
-			log.Printf("Bahut galat attempts. Naya pairing code: %s", pairingCode)
-			fmt.Printf("\nNaya pairing code: %s\n", pairingCode)
-		}
-		sendMessageTo(msg.Chat.ID, "Pairing code galat hai. PC window wala code bhejo: /pair <code>")
-		return
+func tryAutoConnect(msg *tgMessage) bool {
+	if time.Now().After(connectDeadline) {
+		log.Printf("Connect window band hone ke baad chat %d ka message ignore kiya", msg.Chat.ID)
+		sendMessageTo(msg.Chat.ID, "Connect window band ho gaya hai. PC par exe restart karke phir /start bhejo.")
+		return false
 	}
 	cfg.AuthorizedChatID = msg.Chat.ID
 	if err := saveConfig(); err != nil {
-		log.Printf("Pairing save failed: %v", err)
-		sendMessageTo(msg.Chat.ID, "Pair save nahi ho paya. PC par config.json check karo.")
+		log.Printf("Auto-connect save failed: %v", err)
+		sendMessageTo(msg.Chat.ID, "Connect save nahi ho paya. PC par config.json check karo.")
 		cfg.AuthorizedChatID = 0
-		return
+		return false
 	}
-	log.Printf("Chat %d pair ho gayi", msg.Chat.ID)
-	sendMessage("Pair ho gaya. Ab /help bhejo.")
+	log.Printf("Chat %d auto-connect ho gayi", msg.Chat.ID)
+	sendMessage("Connect ho gaya.")
+	return true
 }
 
 func setupLogging() {
@@ -296,8 +286,9 @@ func handleMessage(msg *tgMessage) {
 	}
 	fields := strings.Fields(text)
 	if cfg.AuthorizedChatID == 0 {
-		handlePairing(msg, fields)
-		return
+		if !tryAutoConnect(msg) {
+			return
+		}
 	}
 	if msg.Chat.ID != cfg.AuthorizedChatID {
 		log.Printf("Unauthorized chat %d ka message ignore kiya", msg.Chat.ID)
@@ -332,19 +323,27 @@ func main() {
 	fmt.Println(" Telegram Safe Control")
 	fmt.Println(" Ye window visible rahegi. Window band = bot band.")
 	fmt.Println(" Sirf /status, /ping aur /help commands hain.")
-	fmt.Println(" Pair hone ke baad sirf tumhari chat obey hogi.")
+	fmt.Println(" Connect hone ke baad sirf tumhari chat obey hogi.")
 	fmt.Println(" Logs: is window me aur control.log me.")
 	fmt.Println("==============================================")
 
 	var me tgUser
-	if err := apiCall("getMe", url.Values{}, &me); err != nil {
-		pauseAndExit("Telegram bot se connect nahi ho paya. Token aur internet check karo.\n\n" + sanitize(err.Error()))
+	for attempt := 0; ; attempt++ {
+		err := apiCall("getMe", url.Values{}, &me)
+		if err == nil {
+			break
+		}
+		log.Printf("Bot connect nahi hua: %v", err)
+		if attempt >= 2 {
+			pauseAndExit("Telegram bot se connect nahi ho paya. Token aur internet check karke exe dobara chalao.")
+		}
+		promptForToken("Token galat lag raha hai. BotFather se sahi token paste karke Enter dabao:")
 	}
 	log.Printf("Bot connected: @%s", me.Username)
 	if cfg.AuthorizedChatID == 0 {
-		pairingCode = generatePairingCode()
-		log.Printf("Pairing mode: Telegram par bot ko /pair %s bhejo", pairingCode)
-		fmt.Printf("\nPairing code: %s\nTelegram par bot ko /pair %s bhejo\n\n", pairingCode, pairingCode)
+		connectDeadline = time.Now().Add(10 * time.Minute)
+		log.Printf("Auto-connect mode: 10 minute ke andar Telegram par bot ko /start bhejo")
+		fmt.Printf("\nAuto-connect ready hai. 10 minute ke andar Telegram par bot ko /start bhejo.\n\n")
 	} else {
 		log.Printf("Authorized chat ID set hai. Commands ke liye Telegram par /help bhejo.")
 	}
