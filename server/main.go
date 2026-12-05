@@ -13,9 +13,12 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -40,12 +43,75 @@ type wsMessage struct {
 	DeviceID  string `json:"device_id,omitempty"`
 	Name      string `json:"name,omitempty"`
 	Nickname  string `json:"nickname,omitempty"`
+	PublicKey string `json:"public_key,omitempty"`
 	Version   string `json:"version,omitempty"`
 	Text      string `json:"text,omitempty"`
 	Sig       string `json:"sig,omitempty"`
 }
 
 var deviceSecret string
+
+const maxMessageSize = 64 * 1024
+
+var allowedDeviceTypes = map[string]bool{
+	"status":       true,
+	"pong":         true,
+	"nickname_set": true,
+	"alert":        true,
+}
+
+func validRequestID(id string) bool {
+	if len(id) < 3 || len(id) > 32 {
+		return false
+	}
+	parts := strings.Split(id, "-")
+	if len(parts) != 2 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for _, c := range p {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type connRateLimiter struct {
+	mu       sync.Mutex
+	attempts map[string][]time.Time
+}
+
+var connLimiter = &connRateLimiter{attempts: map[string][]time.Time{}}
+
+func (l *connRateLimiter) allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+	kept := l.attempts[ip][:0]
+	for _, t := range l.attempts[ip] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= 10 {
+		l.attempts[ip] = kept
+		return false
+	}
+	l.attempts[ip] = append(kept, now)
+	return true
+}
+
+// Browser-based connections ke liye allowed origins. Default khali hai:
+// native exe Origin header nahi bhejta, aur browser origins reject hote
+// hain. Origin validation device authentication ka replacement nahi hai;
+// dono saath lagte hain.
+var allowedOrigins = map[string]bool{}
 
 func signMessage(m wsMessage) string {
 	if deviceSecret == "" {
@@ -82,8 +148,10 @@ type knownPC struct {
 }
 
 var (
-	knownMu sync.Mutex
-	known   = map[string]*knownPC{}
+	bindMu   sync.Mutex
+	bindings = map[string]string{}
+	knownMu  sync.Mutex
+	known    = map[string]*knownPC{}
 	istZone = func() *time.Location {
 		if loc, err := time.LoadLocation("Asia/Kolkata"); err == nil {
 			return loc
@@ -217,7 +285,13 @@ var (
 	pending    = map[string]chan wsMessage{}
 	reqCounter uint64
 	httpClient = &http.Client{Timeout: 40 * time.Second}
-	upgrader   = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	upgrader   = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return true
+		}
+		return allowedOrigins[origin]
+	}}
 )
 
 func shortID(id string) string {
@@ -290,11 +364,20 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	ip := r.RemoteAddr
+	if i := strings.LastIndex(ip, ":"); i > 0 {
+		ip = ip[:i]
+	}
+	if !connLimiter.allow(ip) {
+		http.Error(w, "too many connections", http.StatusTooManyRequests)
+		return
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("ws upgrade failed: %v", err)
 		return
 	}
+	conn.SetReadLimit(maxMessageSize)
 	conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	var reg wsMessage
 	if err := conn.ReadJSON(&reg); err != nil || reg.Type != "register" || reg.DeviceID == "" {
@@ -302,7 +385,58 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 		conn.Close()
 		return
 	}
-	conn.SetReadDeadline(time.Time{})
+	pubRaw, err := base64.StdEncoding.DecodeString(reg.PublicKey)
+	if err != nil || len(pubRaw) != ed25519.PublicKeySize {
+		conn.Close()
+		return
+	}
+	idHash := sha256.Sum256(pubRaw)
+	if hex.EncodeToString(idHash[:])[:32] != reg.DeviceID {
+		conn.Close()
+		return
+	}
+	bindMu.Lock()
+	boundKey, bound := bindings[reg.DeviceID]
+	bindMu.Unlock()
+	if bound && boundKey != reg.PublicKey {
+		conn.Close()
+		return
+	}
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		conn.Close()
+		return
+	}
+	challenge := wsMessage{Type: "challenge", Text: base64.StdEncoding.EncodeToString(nonce)}
+	challenge.Sig = signMessage(challenge)
+	if err := conn.WriteJSON(challenge); err != nil {
+		conn.Close()
+		return
+	}
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var auth wsMessage
+	if err := conn.ReadJSON(&auth); err != nil || auth.Type != "auth" || !verifyMessage(auth) {
+		conn.Close()
+		return
+	}
+	sigRaw, err := base64.StdEncoding.DecodeString(auth.Text)
+	if err != nil || !ed25519.Verify(ed25519.PublicKey(pubRaw), nonce, sigRaw) {
+		conn.Close()
+		return
+	}
+	bindMu.Lock()
+	bindings[reg.DeviceID] = reg.PublicKey
+	bindMu.Unlock()
+	authOK := wsMessage{Type: "auth_ok"}
+	authOK.Sig = signMessage(authOK)
+	if err := conn.WriteJSON(authOK); err != nil {
+		conn.Close()
+		return
+	}
+	conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	})
 	name := strings.TrimSpace(reg.Name)
 	if name == "" {
 		name = "PC"
@@ -331,10 +465,31 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	msgWindowStart := time.Now()
+	msgCount := 0
 	for {
 		var msg wsMessage
 		if err := conn.ReadJSON(&msg); err != nil {
 			break
+		}
+		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		if time.Since(msgWindowStart) > time.Minute {
+			msgWindowStart = time.Now()
+			msgCount = 0
+		}
+		msgCount++
+		if msgCount > 120 {
+			break
+		}
+		if !allowedDeviceTypes[msg.Type] {
+			continue
+		}
+		if msg.Type == "alert" {
+			if len(msg.Text) > 500 {
+				continue
+			}
+		} else if !validRequestID(msg.RequestID) {
+			continue
 		}
 		if !verifyMessage(msg) {
 			continue
@@ -432,6 +587,7 @@ func helpText() string {
 		"/status - sab PC ka status\n" +
 		"/status <pc-name> - ek PC ka status\n" +
 		"/nick <pc-name> <nickname> - PC ka nickname set karo\n" +
+		"/revoke <pc-name> - device revoke karo, PC nayi key se re-pair hoga\n" +
 		"/ping - bot alive check\n" +
 		"/help - ye list"
 }
@@ -558,6 +714,47 @@ func handleMessage(msg *tgMessage) {
 		p.nickname = nick
 		markKnown(p, true)
 		sendMessage(owner, fmt.Sprintf("Nickname set ho gaya: %s (%s)", nick, p.name))
+	case "/revoke":
+		if arg == "" {
+			sendMessage(owner, "Use: /revoke <pc-name>\n\n"+pcsText())
+			return
+		}
+		if p := findPC(arg); p != nil {
+			bindMu.Lock()
+			delete(bindings, p.id)
+			bindMu.Unlock()
+			revoked := wsMessage{Type: "revoked"}
+			revoked.Sig = signMessage(revoked)
+			p.send(revoked)
+			pcsMu.Lock()
+			if pcs[p.id] == p {
+				delete(pcs, p.id)
+			}
+			pcsMu.Unlock()
+			knownMu.Lock()
+			delete(known, p.id)
+			knownMu.Unlock()
+			p.conn.Close()
+			sendMessage(owner, fmt.Sprintf("Device revoke ho gaya: %s. PC nayi key se dobara pair ho jayega.", p.displayName()))
+			return
+		}
+		for _, k := range offlinePCs() {
+			name := k.nickname
+			if strings.TrimSpace(name) == "" {
+				name = k.name
+			}
+			if strings.EqualFold(name, arg) || strings.EqualFold(k.name, arg) || strings.EqualFold(shortID(k.id), arg) {
+				bindMu.Lock()
+				delete(bindings, k.id)
+				bindMu.Unlock()
+				knownMu.Lock()
+				delete(known, k.id)
+				knownMu.Unlock()
+				sendMessage(owner, fmt.Sprintf("Device revoke ho gaya: %s. PC nayi key se dobara pair ho jayega.", name))
+				return
+			}
+		}
+		sendMessage(owner, "Ye PC nahi mila.\n\n"+pcsText())
 	default:
 		sendMessage(owner, "Ye command available nahi hai.\n\n"+helpText())
 	}
@@ -589,6 +786,11 @@ func main() {
 	// Privacy: server koi log nahi likhta (PC naam/chat ID bhi nahi).
 	log.SetOutput(io.Discard)
 	deviceSecret = strings.TrimSpace(os.Getenv("DEVICE_SECRET"))
+	for _, o := range strings.Split(os.Getenv("ALLOWED_ORIGINS"), ",") {
+		if o = strings.TrimSpace(o); o != "" {
+			allowedOrigins[o] = true
+		}
+	}
 	botToken = strings.TrimSpace(os.Getenv("BOT_TOKEN"))
 	if botToken == "" {
 		log.Fatal("BOT_TOKEN environment variable set karo (server par, exe me nahi).")
