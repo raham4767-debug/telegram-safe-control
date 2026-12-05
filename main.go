@@ -63,7 +63,7 @@ func verifyMessage(m wsMessage) bool {
 	return hmac.Equal([]byte(signMessage(m)), []byte(m.Sig))
 }
 
-const appVersion = "2.0.3"
+const appVersion = "2.0.4"
 
 type Config struct {
 	RelayURL   string `json:"relay_url"`
