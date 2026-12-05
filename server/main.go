@@ -13,6 +13,10 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -35,16 +39,92 @@ type wsMessage struct {
 	RequestID string `json:"request_id,omitempty"`
 	DeviceID  string `json:"device_id,omitempty"`
 	Name      string `json:"name,omitempty"`
+	Nickname  string `json:"nickname,omitempty"`
 	Version   string `json:"version,omitempty"`
 	Text      string `json:"text,omitempty"`
+	Sig       string `json:"sig,omitempty"`
+}
+
+var deviceSecret string
+
+func signMessage(m wsMessage) string {
+	if deviceSecret == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(deviceSecret))
+	mac.Write([]byte(m.Type + "|" + m.RequestID + "|" + m.Text))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func verifyMessage(m wsMessage) bool {
+	if deviceSecret == "" {
+		return true
+	}
+	return hmac.Equal([]byte(signMessage(m)), []byte(m.Sig))
 }
 
 type pcConn struct {
-	id      string
-	name    string
-	version string
-	conn    *websocket.Conn
-	writeMu sync.Mutex
+	id       string
+	name     string
+	nickname string
+	version  string
+	conn     *websocket.Conn
+	writeMu  sync.Mutex
+}
+
+type knownPC struct {
+	id       string
+	name     string
+	nickname string
+	version  string
+	online   bool
+	lastSeen time.Time
+}
+
+var (
+	knownMu sync.Mutex
+	known   = map[string]*knownPC{}
+	istZone = func() *time.Location {
+		if loc, err := time.LoadLocation("Asia/Kolkata"); err == nil {
+			return loc
+		}
+		return time.FixedZone("IST", 5*3600+1800)
+	}()
+)
+
+func (p *pcConn) displayName() string {
+	if strings.TrimSpace(p.nickname) != "" {
+		return p.nickname
+	}
+	return p.name
+}
+
+func markKnown(p *pcConn, online bool) {
+	knownMu.Lock()
+	defer knownMu.Unlock()
+	k, ok := known[p.id]
+	if !ok {
+		k = &knownPC{id: p.id}
+		known[p.id] = k
+	}
+	k.name = p.name
+	k.nickname = p.nickname
+	k.version = p.version
+	k.online = online
+	k.lastSeen = time.Now()
+}
+
+func offlinePCs() []*knownPC {
+	knownMu.Lock()
+	defer knownMu.Unlock()
+	var out []*knownPC
+	for _, k := range known {
+		if !k.online {
+			out = append(out, k)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].lastSeen.After(out[j].lastSeen) })
+	return out
 }
 
 type releaseAsset struct {
@@ -177,6 +257,10 @@ func listPCs() []*pcConn {
 }
 
 func requestFromPC(p *pcConn, typ string) (string, error) {
+	return requestFromPCText(p, typ, "")
+}
+
+func requestFromPCText(p *pcConn, typ, text string) (string, error) {
 	n := atomic.AddUint64(&reqCounter, 1)
 	reqID := fmt.Sprintf("%d-%d", time.Now().UnixNano(), n)
 	ch := make(chan wsMessage, 1)
@@ -188,7 +272,9 @@ func requestFromPC(p *pcConn, typ string) (string, error) {
 		delete(pending, reqID)
 		pendingMu.Unlock()
 	}()
-	if err := p.send(wsMessage{Type: typ, RequestID: reqID}); err != nil {
+	reqMsg := wsMessage{Type: typ, RequestID: reqID, Text: text}
+	reqMsg.Sig = signMessage(reqMsg)
+	if err := p.send(reqMsg); err != nil {
 		return "", err
 	}
 	select {
@@ -200,6 +286,10 @@ func requestFromPC(p *pcConn, typ string) (string, error) {
 }
 
 func wsHandler(w http.ResponseWriter, r *http.Request) {
+	if deviceSecret != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Device-Secret")), []byte(deviceSecret)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("ws upgrade failed: %v", err)
@@ -217,17 +307,18 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "PC"
 	}
-	pc := &pcConn{id: reg.DeviceID, name: name, version: strings.TrimSpace(reg.Version), conn: conn}
+	pc := &pcConn{id: reg.DeviceID, name: name, nickname: strings.TrimSpace(reg.Nickname), version: strings.TrimSpace(reg.Version), conn: conn}
 	pcsMu.Lock()
 	if old, ok := pcs[pc.id]; ok {
 		old.conn.Close()
 	}
 	pcs[pc.id] = pc
 	pcsMu.Unlock()
+	markKnown(pc, true)
 	log.Printf("PC connected: %s (%s)", pc.name, shortID(pc.id))
-	notifyOwner(fmt.Sprintf("PC connect ho gaya: %s (%s)\n/status bhej kar status dekho.", pc.name, shortID(pc.id)))
+	notifyOwner(fmt.Sprintf("PC connect ho gaya: %s (%s)\n/status bhej kar status dekho.", pc.displayName(), shortID(pc.id)))
 	if pc.version != "" && pc.version != latestVersion() {
-		notifyOwner(fmt.Sprintf("Update available hai: %s par version %s chal raha hai, naya version %s hai. Telegram Saved Messages se naya Setup install karo.", pc.name, pc.version, latestVersion()))
+		notifyOwner(fmt.Sprintf("Update available hai: %s par version %s chal raha hai, naya version %s hai. App khud naya version download karke install kar lega, kuch karne ki zaroorat nahi hai.", pc.displayName(), pc.version, latestVersion()))
 	}
 
 	go func() {
@@ -245,6 +336,13 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 		if err := conn.ReadJSON(&msg); err != nil {
 			break
 		}
+		if !verifyMessage(msg) {
+			continue
+		}
+		if msg.Type == "alert" && strings.TrimSpace(msg.Text) != "" {
+			notifyOwner(msg.Text)
+			continue
+		}
 		if msg.RequestID != "" {
 			pendingMu.Lock()
 			ch, ok := pending[msg.RequestID]
@@ -258,13 +356,17 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	pcsMu.Lock()
-	if pcs[pc.id] == pc {
+	current := pcs[pc.id] == pc
+	if current {
 		delete(pcs, pc.id)
 	}
 	pcsMu.Unlock()
+	if current {
+		markKnown(pc, false)
+	}
 	conn.Close()
 	log.Printf("PC disconnected: %s (%s)", pc.name, shortID(pc.id))
-	notifyOwner(fmt.Sprintf("PC disconnect ho gaya: %s (%s)", pc.name, shortID(pc.id)))
+	notifyOwner(fmt.Sprintf("PC disconnect ho gaya: %s (%s)", pc.displayName(), shortID(pc.id)))
 }
 
 // --- Telegram ---
@@ -326,28 +428,52 @@ func sendMessage(chatID int64, text string) {
 
 func helpText() string {
 	return "Telegram Safe Control commands:\n" +
-		"/pcs - connected PC list\n" +
+		"/pcs - PC list (offline ka last seen bhi)\n" +
 		"/status - sab PC ka status\n" +
 		"/status <pc-name> - ek PC ka status\n" +
+		"/nick <pc-name> <nickname> - PC ka nickname set karo\n" +
 		"/ping - bot alive check\n" +
 		"/help - ye list"
 }
 
 func pcsText() string {
 	list := listPCs()
-	if len(list) == 0 {
+	offline := offlinePCs()
+	if len(list) == 0 && len(offline) == 0 {
 		return "Koi PC connected nahi hai. PC par exe chalao."
 	}
 	var b strings.Builder
-	b.WriteString("Connected PC:\n")
-	for _, p := range list {
-		v := p.version
-		if v == "" {
-			v = "pata nahi"
+	if len(list) > 0 {
+		b.WriteString("Online PC:\n")
+		for _, p := range list {
+			v := p.version
+			if v == "" {
+				v = "pata nahi"
+			}
+			fmt.Fprintf(&b, "- %s (%s) version %s\n", p.displayName(), shortID(p.id), v)
 		}
-		fmt.Fprintf(&b, "- %s (%s) version %s\n", p.name, shortID(p.id), v)
+	}
+	if len(offline) > 0 {
+		b.WriteString("Offline PC:\n")
+		for _, k := range offline {
+			name := k.nickname
+			if strings.TrimSpace(name) == "" {
+				name = k.name
+			}
+			fmt.Fprintf(&b, "- %s (%s) last seen %s\n", name, shortID(k.id), k.lastSeen.In(istZone).Format("02 Jan 15:04"))
+		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func findPC(arg string) *pcConn {
+	for _, p := range listPCs() {
+		if strings.EqualFold(p.name, arg) || strings.EqualFold(p.nickname, arg) || strings.EqualFold(shortID(p.id), arg) ||
+			strings.HasPrefix(strings.ToLower(p.name), strings.ToLower(arg)) || strings.HasPrefix(strings.ToLower(p.nickname), strings.ToLower(arg)) {
+			return p
+		}
+	}
+	return nil
 }
 
 func statusText(arg string) string {
@@ -359,10 +485,8 @@ func statusText(arg string) string {
 	if arg == "" {
 		targets = list
 	} else {
-		for _, p := range list {
-			if strings.EqualFold(p.name, arg) || strings.EqualFold(shortID(p.id), arg) || strings.HasPrefix(strings.ToLower(p.name), strings.ToLower(arg)) {
-				targets = append(targets, p)
-			}
+		if p := findPC(arg); p != nil {
+			targets = append(targets, p)
 		}
 		if len(targets) == 0 {
 			return "Ye PC nahi mila.\n\n" + pcsText()
@@ -370,7 +494,7 @@ func statusText(arg string) string {
 	}
 	var b strings.Builder
 	for _, p := range targets {
-		fmt.Fprintf(&b, "— %s (%s)\n", p.name, shortID(p.id))
+		fmt.Fprintf(&b, "— %s (%s)\n", p.displayName(), shortID(p.id))
 		text, err := requestFromPC(p, "status_request")
 		if err != nil {
 			b.WriteString("Status nahi mila (PC busy ya disconnect ho gaya).\n\n")
@@ -416,6 +540,24 @@ func handleMessage(msg *tgMessage) {
 		sendMessage(owner, fmt.Sprintf("Pong. Relay chal raha hai. Connected PC: %d", len(listPCs())))
 	case "/status":
 		sendMessage(owner, statusText(arg))
+	case "/nick":
+		if len(fields) < 3 {
+			sendMessage(owner, "Use: /nick <pc-name> <nickname>\n\n"+pcsText())
+			return
+		}
+		p := findPC(fields[1])
+		if p == nil {
+			sendMessage(owner, "Ye PC nahi mila.\n\n"+pcsText())
+			return
+		}
+		nick := strings.Join(fields[2:], " ")
+		if _, err := requestFromPCText(p, "set_nickname", nick); err != nil {
+			sendMessage(owner, "Nickname set nahi ho paya (PC busy ya disconnect ho gaya).")
+			return
+		}
+		p.nickname = nick
+		markKnown(p, true)
+		sendMessage(owner, fmt.Sprintf("Nickname set ho gaya: %s (%s)", nick, p.name))
 	default:
 		sendMessage(owner, "Ye command available nahi hai.\n\n"+helpText())
 	}
@@ -446,6 +588,7 @@ func telegramLoop() {
 func main() {
 	// Privacy: server koi log nahi likhta (PC naam/chat ID bhi nahi).
 	log.SetOutput(io.Discard)
+	deviceSecret = strings.TrimSpace(os.Getenv("DEVICE_SECRET"))
 	botToken = strings.TrimSpace(os.Getenv("BOT_TOKEN"))
 	if botToken == "" {
 		log.Fatal("BOT_TOKEN environment variable set karo (server par, exe me nahi).")
