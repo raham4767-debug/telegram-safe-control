@@ -2,7 +2,7 @@
 ; Builds TelegramSafeControl-Setup.exe from dist\TelegramSafeControl.exe
 
 #define MyAppName "Telegram Safe Control"
-#define MyAppVersion "2.0.2"
+#define MyAppVersion "2.0.3"
 #define MyAppExeName "TelegramSafeControl.exe"
 
 [Setup]

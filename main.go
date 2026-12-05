@@ -14,9 +14,11 @@ package main
 
 import (
 	"bufio"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -61,12 +63,13 @@ func verifyMessage(m wsMessage) bool {
 	return hmac.Equal([]byte(signMessage(m)), []byte(m.Sig))
 }
 
-const appVersion = "2.0.2"
+const appVersion = "2.0.3"
 
 type Config struct {
-	RelayURL string `json:"relay_url"`
-	DeviceID string `json:"device_id"`
-	Nickname string `json:"nickname,omitempty"`
+	RelayURL   string `json:"relay_url"`
+	DeviceID   string `json:"device_id"`
+	PrivateKey string `json:"private_key,omitempty"`
+	Nickname   string `json:"nickname,omitempty"`
 }
 
 type wsMessage struct {
@@ -75,6 +78,7 @@ type wsMessage struct {
 	DeviceID  string `json:"device_id,omitempty"`
 	Name      string `json:"name,omitempty"`
 	Nickname  string `json:"nickname,omitempty"`
+	PublicKey string `json:"public_key,omitempty"`
 	Version   string `json:"version,omitempty"`
 	Text      string `json:"text,omitempty"`
 	Sig       string `json:"sig,omitempty"`
@@ -85,6 +89,8 @@ var (
 	configPath   string
 	exeDir       string
 	dataDir      string
+	devicePub    ed25519.PublicKey
+	devicePriv   ed25519.PrivateKey
 	hostname     string
 	user32       = syscall.NewLazyDLL("user32.dll")
 	kernel32     = syscall.NewLazyDLL("kernel32.dll")
@@ -192,13 +198,24 @@ func loadConfig() {
 	} else if normalized, err := normalizeRelayURL(cfg.RelayURL); err == nil {
 		cfg.RelayURL = normalized
 	}
-	if cfg.DeviceID == "" {
-		var b [16]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			pauseAndExit("Device ID nahi ban payi.")
+	if cfg.PrivateKey != "" {
+		if raw, err := base64.StdEncoding.DecodeString(cfg.PrivateKey); err == nil && len(raw) == ed25519.PrivateKeySize {
+			devicePriv = ed25519.PrivateKey(raw)
+			devicePub = devicePriv.Public().(ed25519.PublicKey)
 		}
-		cfg.DeviceID = hex.EncodeToString(b[:])
 	}
+	if devicePriv == nil {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			pauseAndExit("Device key nahi ban payi.")
+		}
+		devicePub, devicePriv = pub, priv
+		cfg.PrivateKey = base64.StdEncoding.EncodeToString(priv)
+	}
+	// DeviceID public key se banta hai: bina private key ke koi
+	// dusra PC is DeviceID ko spoof nahi kar sakta.
+	idHash := sha256.Sum256(devicePub)
+	cfg.DeviceID = hex.EncodeToString(idHash[:])[:32]
 	if err := saveConfig(); err != nil {
 		pauseAndExit("config.json save nahi ho paya: " + err.Error())
 	}
@@ -353,9 +370,33 @@ func connectOnce() error {
 		defer writeMu.Unlock()
 		return conn.WriteJSON(m)
 	}
-	if err := writeJSON(wsMessage{Type: "register", DeviceID: cfg.DeviceID, Name: hostname, Nickname: cfg.Nickname, Version: appVersion}); err != nil {
+	if err := writeJSON(wsMessage{Type: "register", DeviceID: cfg.DeviceID, Name: hostname, Nickname: cfg.Nickname, PublicKey: base64.StdEncoding.EncodeToString(devicePub), Version: appVersion}); err != nil {
 		return err
 	}
+	conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	var challenge wsMessage
+	if err := conn.ReadJSON(&challenge); err != nil {
+		return err
+	}
+	if challenge.Type != "challenge" || !verifyMessage(challenge) {
+		return fmt.Errorf("relay challenge galat hai")
+	}
+	nonce, err := base64.StdEncoding.DecodeString(challenge.Text)
+	if err != nil {
+		return fmt.Errorf("relay challenge galat hai")
+	}
+	sig := ed25519.Sign(devicePriv, nonce)
+	if err := writeJSON(wsMessage{Type: "auth", Text: base64.StdEncoding.EncodeToString(sig)}); err != nil {
+		return err
+	}
+	var authOK wsMessage
+	if err := conn.ReadJSON(&authOK); err != nil {
+		return err
+	}
+	if authOK.Type != "auth_ok" || !verifyMessage(authOK) {
+		return fmt.Errorf("device authentication fail ho gaya")
+	}
+	conn.SetReadDeadline(time.Time{})
 	log.Printf("Relay se connect ho gaya. PC name: %s", hostname)
 	log.Printf("Telegram par bot ko /start bhejo, phir /status se status dekho.")
 	done := make(chan struct{})
@@ -395,6 +436,20 @@ func connectOnce() error {
 			continue
 		}
 		switch msg.Type {
+		case "revoked":
+			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				return err
+			}
+			devicePub, devicePriv = pub, priv
+			cfg.PrivateKey = base64.StdEncoding.EncodeToString(priv)
+			idHash := sha256.Sum256(devicePub)
+			cfg.DeviceID = hex.EncodeToString(idHash[:])[:32]
+			if err := saveConfig(); err != nil {
+				log.Printf("Nayi device key save nahi ho payi: %v", err)
+			}
+			log.Printf("Device revoke ho gaya. Nayi key se dobara pair ho raha hu.")
+			return fmt.Errorf("revoked")
 		case "status_request":
 			log.Printf("Status request aayi")
 			if err := writeJSON(wsMessage{Type: "status", RequestID: msg.RequestID, Text: statusText()}); err != nil {
@@ -518,7 +573,7 @@ func main() {
 	fmt.Println("==============================================")
 	fmt.Println(" Telegram Safe Control")
 	fmt.Println(" Sirf ye exe run karna hai. Window band = PC disconnect.")
-	fmt.Println(" Telegram par /pcs, /status, /ping, /help aur /nick chalenge.")
+	fmt.Println(" Telegram par /pcs, /status, /ping, /help, /nick aur /revoke chalenge.")
 	fmt.Println(" Logs: is window me aur control.log me.")
 	fmt.Println("==============================================")
 	fmt.Println(" Version:", appVersion)
