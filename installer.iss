@@ -2,7 +2,7 @@
 ; Builds TelegramSafeControl-Setup.exe from dist\TelegramSafeControl.exe
 
 #define MyAppName "Telegram Safe Control"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.0.1"
 #define MyAppExeName "TelegramSafeControl.exe"
 
 [Setup]
@@ -40,3 +40,13 @@ Type: filesandordirs; Name: "{app}"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    RegWriteStringValue(HKCU,
+      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F3A2B41-7C6D-4E9A-9B21-5D4E8A1F0C77}_is1',
+      'UninstallString',
+      '"' + ExpandConstant('{uninstallexe}') + '" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART');
+end;

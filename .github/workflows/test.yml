@@ -23,7 +23,7 @@ jobs:
           go build -ldflags "-X main.defaultRelayURL=ws://127.0.0.1:8080/ws/device" -o TelegramSafeControl.exe .
           $env:BOT_TOKEN = "test-token"
           $env:PORT = "8080"
-          $env:LATEST_VERSION = "2.0.0"
+          $env:LATEST_VERSION = "2.0.1"
           $relay = Start-Process .\relay.exe -PassThru -WindowStyle Hidden
           $ok = $false
           foreach ($i in 1..20) {
@@ -34,7 +34,7 @@ jobs:
           }
           if (-not $ok) { throw "Relay healthz fail" }
           $ver = Invoke-RestMethod http://127.0.0.1:8080/version -TimeoutSec 5
-          if ("$ver" -ne "2.0.0") { throw "Version endpoint galat: $ver" }
+          if ("$ver" -ne "2.0.1") { throw "Version endpoint galat: $ver" }
           $client = Start-Process .\TelegramSafeControl.exe -PassThru -WindowStyle Hidden -WorkingDirectory $PWD
           Start-Sleep -Seconds 6
           $log = Get-Content control.log -Raw
@@ -70,6 +70,7 @@ jobs:
           if (Test-Path (Join-Path $env:PUBLIC "Desktop\Telegram Safe Control.lnk")) { throw "Public desktop shortcut ban gaya" }
           $un = Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall" | Get-ItemProperty | Where-Object { $_.DisplayName -eq "Telegram Safe Control" }
           if (-not $un) { throw "Uninstall entry nahi mili" }
+          if ($un.UninstallString -notmatch "VERYSILENT") { throw "Uninstall single-click silent nahi hai: $($un.UninstallString)" }
           Get-Process TelegramSafeControl -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep -Seconds 1
           Start-Process (Join-Path $appDir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
