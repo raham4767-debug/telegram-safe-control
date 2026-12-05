@@ -51,6 +51,7 @@ Relay URL badalna ho to PC par `config.json` delete karke exe dobara chalao; win
 - Sirf owner chat ke commands obey hote hain; baaki sab ignore hote hain.
 - Har PC ki apni unique device key hoti hai. Registration par server key ka proof verify karta hai; galat secret ya galat key wala connection reject ho jata hai, aur kisi existing DeviceID ko spoof karke purana connection nahi hataya ja sakta. Secret aur private key kabhi log me nahi likhe jate.
 - WebSocket par sirf allowed origins accept hote hain; browser se aane wale unknown origins reject ho jate hain. Origin check device authentication ke saath lagta hai, uska replacement nahi hai.
+- Device messages par size limit, type aur request ID validation, read deadline aur rate limit lage hain; oversized ya invalid messages reject ho jate hain.
 - PCs sirf status bhejte hain; relay se PC par koi control action nahi jata.
 - Setup ke baad app automatic chalta hai aur PC login par auto-start hota hai. Uninstall karne par (Windows Settings > Apps se) app ki saari files aur auto-start dono hat jate hain. Naya version aane par app relay se naya Setup download karke SHA256 verify karta hai aur khud silent install kar leta hai; manual install ki zaroorat nahi hai.
 
