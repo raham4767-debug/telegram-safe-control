@@ -38,7 +38,7 @@ import (
 // Build time par GitHub Actions RELAY_URL variable se set hota hai.
 var defaultRelayURL string
 
-const appVersion = "2.0.0"
+const appVersion = "2.0.1"
 
 type Config struct {
 	RelayURL string `json:"relay_url"`
