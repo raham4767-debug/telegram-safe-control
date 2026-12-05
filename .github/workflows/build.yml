@@ -26,7 +26,7 @@ jobs:
         run: |
           go vet ./...
           New-Item -ItemType Directory -Force dist | Out-Null
-          go build -trimpath -ldflags "-s -w -X main.defaultRelayURL=${{ vars.RELAY_URL }}" -o dist/TelegramSafeControl.exe .
+          go build -trimpath -ldflags "-s -w -X main.defaultRelayURL=${{ vars.RELAY_URL }} -X main.defaultDeviceSecret=${{ secrets.DEVICE_SECRET }}" -o dist/TelegramSafeControl.exe .
           Copy-Item config.example.json dist/config.example.json
           Copy-Item README.md dist/README.md
 

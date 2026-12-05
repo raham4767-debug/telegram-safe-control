@@ -1,0 +1,33 @@
+name: E2E bot test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Run client against live relay
+        shell: pwsh
+        run: |
+          go build -ldflags "-X main.defaultRelayURL=${{ vars.RELAY_URL }} -X main.defaultDeviceSecret=${{ secrets.DEVICE_SECRET }}" -o TelegramSafeControl.exe .
+          $client = Start-Process .\TelegramSafeControl.exe -PassThru -WindowStyle Hidden -WorkingDirectory $PWD
+          $ok = $false
+          foreach ($i in 1..30) {
+            Start-Sleep -Seconds 1
+            if ((Test-Path control.log) -and ((Get-Content control.log -Raw) -match "Relay se connect ho gaya")) { $ok = $true; break }
+          }
+          if (-not $ok) { throw "Client live relay se connect nahi hua" }
+          Write-Host "Client connected. Bot test window open hai."
+          Start-Sleep -Seconds 420
+          Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue
+          Write-Host "E2E window band"

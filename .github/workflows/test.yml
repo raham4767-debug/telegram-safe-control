@@ -19,11 +19,13 @@ jobs:
       - name: Runtime test with local relay
         shell: pwsh
         run: |
+          go test ./server
           go build -o relay.exe ./server
-          go build -ldflags "-X main.defaultRelayURL=ws://127.0.0.1:8080/ws/device" -o TelegramSafeControl.exe .
+          go build -ldflags "-X main.defaultRelayURL=ws://127.0.0.1:8080/ws/device -X main.defaultDeviceSecret=test-secret-123" -o TelegramSafeControl.exe .
           $env:BOT_TOKEN = "test-token"
+          $env:DEVICE_SECRET = "test-secret-123"
           $env:PORT = "8080"
-          $env:LATEST_VERSION = "2.0.1"
+          $env:LATEST_VERSION = "2.0.5"
           $relay = Start-Process .\relay.exe -PassThru -WindowStyle Hidden
           $ok = $false
           foreach ($i in 1..20) {
@@ -34,12 +36,27 @@ jobs:
           }
           if (-not $ok) { throw "Relay healthz fail" }
           $ver = Invoke-RestMethod http://127.0.0.1:8080/version -TimeoutSec 5
-          if ("$ver" -ne "2.0.1") { throw "Version endpoint galat: $ver" }
+          if ("$ver" -ne "2.0.5") { throw "Version endpoint galat: $ver" }
           $client = Start-Process .\TelegramSafeControl.exe -PassThru -WindowStyle Hidden -WorkingDirectory $PWD
           Start-Sleep -Seconds 6
           $log = Get-Content control.log -Raw
           if ($log -notmatch "Relay se connect ho gaya") { throw "Client relay se connect nahi hua" }
           Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force badtest | Out-Null
+          go build -ldflags "-X main.defaultRelayURL=ws://127.0.0.1:8080/ws/device -X main.defaultDeviceSecret=wrong-secret" -o badtest/TelegramSafeControl.exe .
+          $bad = Start-Process .\badtest\TelegramSafeControl.exe -PassThru -WindowStyle Hidden -WorkingDirectory (Join-Path $PWD "badtest")
+          Start-Sleep -Seconds 6
+          $badLog = ""
+          if (Test-Path badtest/control.log) { $badLog = Get-Content badtest/control.log -Raw }
+          if ($badLog -match "Relay se connect ho gaya") { throw "Galat secret wala client connect ho gaya" }
+          Stop-Process -Id $bad.Id -Force -ErrorAction SilentlyContinue
+          $ws = [System.Net.WebSockets.ClientWebSocket]::new()
+          $ws.Options.SetRequestHeader("Origin", "https://unknown.example")
+          $ws.Options.SetRequestHeader("X-Device-Secret", "test-secret-123")
+          $rejected = $false
+          try { $ws.ConnectAsync([Uri]"ws://127.0.0.1:8080/ws/device", [System.Threading.CancellationToken]::None).GetAwaiter().GetResult() } catch { $rejected = $true }
+          if (-not $rejected) { throw "Unknown origin accept ho gaya" }
+          $ws.Dispose()
           Stop-Process -Id $relay.Id -Force -ErrorAction SilentlyContinue
           Write-Host "Runtime test pass"
 
