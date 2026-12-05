@@ -14,6 +14,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -28,6 +29,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -38,11 +40,33 @@ import (
 // Build time par GitHub Actions RELAY_URL variable se set hota hai.
 var defaultRelayURL string
 
-const appVersion = "2.0.1"
+// Build time par GitHub Actions DEVICE_SECRET secret se set hota hai.
+// Relay sirf sahi secret wale PC ko accept karta hai aur har request
+// HMAC signature se verify hoti hai.
+var defaultDeviceSecret string
+
+func signMessage(m wsMessage) string {
+	if defaultDeviceSecret == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(defaultDeviceSecret))
+	mac.Write([]byte(m.Type + "|" + m.RequestID + "|" + m.Text))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func verifyMessage(m wsMessage) bool {
+	if defaultDeviceSecret == "" {
+		return true
+	}
+	return hmac.Equal([]byte(signMessage(m)), []byte(m.Sig))
+}
+
+const appVersion = "2.0.2"
 
 type Config struct {
 	RelayURL string `json:"relay_url"`
 	DeviceID string `json:"device_id"`
+	Nickname string `json:"nickname,omitempty"`
 }
 
 type wsMessage struct {
@@ -50,14 +74,17 @@ type wsMessage struct {
 	RequestID string `json:"request_id,omitempty"`
 	DeviceID  string `json:"device_id,omitempty"`
 	Name      string `json:"name,omitempty"`
+	Nickname  string `json:"nickname,omitempty"`
 	Version   string `json:"version,omitempty"`
 	Text      string `json:"text,omitempty"`
+	Sig       string `json:"sig,omitempty"`
 }
 
 var (
 	cfg          Config
 	configPath   string
 	exeDir       string
+	dataDir      string
 	hostname     string
 	user32       = syscall.NewLazyDLL("user32.dll")
 	kernel32     = syscall.NewLazyDLL("kernel32.dll")
@@ -66,6 +93,8 @@ var (
 	procMemStat  = kernel32.NewProc("GlobalMemoryStatusEx")
 	procPower    = kernel32.NewProc("GetSystemPowerStatus")
 	procConTitle = kernel32.NewProc("SetConsoleTitleW")
+	procDiskFree = kernel32.NewProc("GetDiskFreeSpaceExW")
+	procSysTimes = kernel32.NewProc("GetSystemTimes")
 )
 
 const (
@@ -147,7 +176,8 @@ func loadConfig() {
 		pauseAndExit("Exe path nahi mila.")
 	}
 	exeDir = filepath.Dir(exe)
-	configPath = filepath.Join(exeDir, "config.json")
+	dataDir = exeDir
+	configPath = filepath.Join(dataDir, "config.json")
 	data, err := os.ReadFile(configPath)
 	if err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
@@ -179,7 +209,7 @@ func loadConfig() {
 }
 
 func setupLogging() {
-	logPath := filepath.Join(exeDir, "control.log")
+	logPath := filepath.Join(dataDir, "control.log")
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err == nil {
 		log.SetOutput(io.MultiWriter(os.Stdout, f))
@@ -211,6 +241,69 @@ type systemPowerStatus struct {
 	BatteryFullLifeTime uint32
 }
 
+func displayName() string {
+	if strings.TrimSpace(cfg.Nickname) != "" {
+		return cfg.Nickname
+	}
+	return hostname
+}
+
+func batteryInfo() (pct int, onAC bool, ok bool) {
+	var ps systemPowerStatus
+	if r, _, _ := procPower.Call(uintptr(unsafe.Pointer(&ps))); r == 0 || ps.BatteryLifePercent == 255 {
+		return 0, false, false
+	}
+	return int(ps.BatteryLifePercent), ps.ACLineStatus == 1, true
+}
+
+type fileTime struct {
+	Low  uint32
+	High uint32
+}
+
+func (f fileTime) value() uint64 {
+	return uint64(f.High)<<32 | uint64(f.Low)
+}
+
+func cpuUsage() (int, bool) {
+	sample := func() (idle, total uint64, ok bool) {
+		var idleT, kernelT, userT fileTime
+		r, _, _ := procSysTimes.Call(uintptr(unsafe.Pointer(&idleT)), uintptr(unsafe.Pointer(&kernelT)), uintptr(unsafe.Pointer(&userT)))
+		if r == 0 {
+			return 0, 0, false
+		}
+		return idleT.value(), kernelT.value() + userT.value(), true
+	}
+	idle1, total1, ok1 := sample()
+	if !ok1 {
+		return 0, false
+	}
+	time.Sleep(500 * time.Millisecond)
+	idle2, total2, ok2 := sample()
+	if !ok2 || total2 <= total1 {
+		return 0, false
+	}
+	usage := 100 - int((idle2-idle1)*100/(total2-total1))
+	if usage < 0 {
+		usage = 0
+	}
+	if usage > 100 {
+		usage = 100
+	}
+	return usage, true
+}
+
+func diskLine() string {
+	root := filepath.VolumeName(exeDir) + "\\"
+	var freeAvail, total, totalFree uint64
+	r, _, _ := procDiskFree.Call(uintptr(unsafe.Pointer(utf16Ptr(root))),
+		uintptr(unsafe.Pointer(&freeAvail)), uintptr(unsafe.Pointer(&total)), uintptr(unsafe.Pointer(&totalFree)))
+	if r == 0 || total == 0 {
+		return "Disk: pata nahi"
+	}
+	return fmt.Sprintf("Disk: %.1f GB free / %.1f GB", float64(freeAvail)/1e9, float64(total)/1e9)
+}
+
 func statusText() string {
 	tick, _, _ := procTick64.Call()
 	uptime := time.Duration(tick) * time.Millisecond
@@ -221,46 +314,108 @@ func statusText() string {
 		used := mem.TotalPhys - mem.AvailPhys
 		memLine = fmt.Sprintf("RAM: %.1f / %.1f GB used (%d%%)", float64(used)/1e9, float64(mem.TotalPhys)/1e9, mem.MemoryLoad)
 	}
+	cpuLine := "CPU: pata nahi"
+	if usage, ok := cpuUsage(); ok {
+		cpuLine = fmt.Sprintf("CPU: %d%%", usage)
+	}
 	battLine := "Battery: pata nahi (desktop ho sakta hai)"
-	var ps systemPowerStatus
-	if r, _, _ := procPower.Call(uintptr(unsafe.Pointer(&ps))); r != 0 && ps.BatteryLifePercent != 255 {
+	if pct, onAC, ok := batteryInfo(); ok {
 		ac := "battery par"
-		if ps.ACLineStatus == 1 {
+		if onAC {
 			ac = "charging/AC par"
 		}
-		battLine = fmt.Sprintf("Battery: %d%% (%s)", ps.BatteryLifePercent, ac)
+		battLine = fmt.Sprintf("Battery: %d%% (%s)", pct, ac)
 	}
-	return fmt.Sprintf("PC online hai.\nPC: %s\nVersion: %s\nTime: %s\nUptime: %s\n%s\n%s",
-		hostname, appVersion, time.Now().Format("2006-01-02 15:04:05"), uptime.Round(time.Minute), memLine, battLine)
+	pcLine := displayName()
+	if pcLine != hostname {
+		pcLine = fmt.Sprintf("%s (%s)", pcLine, hostname)
+	}
+	return fmt.Sprintf("PC online hai.\nPC: %s\nVersion: %s\nTime: %s\nUptime: %s\n%s\n%s\n%s\n%s",
+		pcLine, appVersion, time.Now().Format("2006-01-02 15:04:05"), uptime.Round(time.Minute), memLine, cpuLine, diskLine(), battLine)
 }
 
 func connectOnce() error {
 	header := http.Header{}
 	header.Set("X-Device-ID", cfg.DeviceID)
 	header.Set("X-Device-Name", hostname)
+	if defaultDeviceSecret != "" {
+		header.Set("X-Device-Secret", defaultDeviceSecret)
+	}
 	conn, _, err := websocket.DefaultDialer.Dial(cfg.RelayURL, header)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	if err := conn.WriteJSON(wsMessage{Type: "register", DeviceID: cfg.DeviceID, Name: hostname, Version: appVersion}); err != nil {
+	var writeMu sync.Mutex
+	writeJSON := func(m wsMessage) error {
+		m.Sig = signMessage(m)
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return conn.WriteJSON(m)
+	}
+	if err := writeJSON(wsMessage{Type: "register", DeviceID: cfg.DeviceID, Name: hostname, Nickname: cfg.Nickname, Version: appVersion}); err != nil {
 		return err
 	}
 	log.Printf("Relay se connect ho gaya. PC name: %s", hostname)
 	log.Printf("Telegram par bot ko /start bhejo, phir /status se status dekho.")
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		alerted := false
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				pct, onAC, ok := batteryInfo()
+				if !ok {
+					continue
+				}
+				if onAC || pct > 25 {
+					alerted = false
+					continue
+				}
+				if pct <= 20 && !alerted {
+					alerted = true
+					log.Printf("Battery low alert bheja: %d%%", pct)
+					writeJSON(wsMessage{Type: "alert", Text: fmt.Sprintf("Battery low: %s par battery %d%% hai, charger laga do.", displayName(), pct)})
+				}
+			}
+		}
+	}()
 	for {
 		var msg wsMessage
 		if err := conn.ReadJSON(&msg); err != nil {
 			return err
 		}
+		if !verifyMessage(msg) {
+			log.Printf("Galat secret wali request ignore ki: %s", msg.Type)
+			continue
+		}
 		switch msg.Type {
 		case "status_request":
 			log.Printf("Status request aayi")
-			if err := conn.WriteJSON(wsMessage{Type: "status", RequestID: msg.RequestID, Text: statusText()}); err != nil {
+			if err := writeJSON(wsMessage{Type: "status", RequestID: msg.RequestID, Text: statusText()}); err != nil {
 				return err
 			}
 		case "ping":
-			if err := conn.WriteJSON(wsMessage{Type: "pong", RequestID: msg.RequestID, Text: "Pong. " + hostname + " online hai."}); err != nil {
+			if err := writeJSON(wsMessage{Type: "pong", RequestID: msg.RequestID, Text: "Pong. " + displayName() + " online hai."}); err != nil {
+				return err
+			}
+		case "set_nickname":
+			nick := strings.TrimSpace(msg.Text)
+			if len(nick) > 40 {
+				nick = nick[:40]
+			}
+			cfg.Nickname = nick
+			if err := saveConfig(); err != nil {
+				log.Printf("Nickname save nahi ho paya: %v", err)
+			} else {
+				log.Printf("Nickname set ho gaya: %s", nick)
+			}
+			if err := writeJSON(wsMessage{Type: "nickname_set", RequestID: msg.RequestID, Text: displayName()}); err != nil {
 				return err
 			}
 		}
@@ -363,7 +518,7 @@ func main() {
 	fmt.Println("==============================================")
 	fmt.Println(" Telegram Safe Control")
 	fmt.Println(" Sirf ye exe run karna hai. Window band = PC disconnect.")
-	fmt.Println(" Telegram par /status, /ping aur /help chalenge.")
+	fmt.Println(" Telegram par /pcs, /status, /ping, /help aur /nick chalenge.")
 	fmt.Println(" Logs: is window me aur control.log me.")
 	fmt.Println("==============================================")
 	fmt.Println(" Version:", appVersion)
